@@ -33,21 +33,7 @@ def test_to_uint8_vectorized_matches_original():
     from pathlib import Path
     import numpy as np
 
-    # Import just the function by reading it directly
-    pipeline_path = Path(__file__).parent.parent / "inference" / "pipeline.py"
-
-    # Load and execute just the _to_uint8 function
-    with open(pipeline_path) as f:
-        content = f.read()
-
-    # Extract and execute _to_uint8 function (minimal dependencies)
-    exec_globals = {"np": np}
-    # Find the function definition
-    start_idx = content.find("def _to_uint8(arr):")
-    end_idx = content.find("\nif __name__", start_idx)
-    func_code = content[start_idx:end_idx]
-    exec(func_code, exec_globals)
-    _to_uint8 = exec_globals["_to_uint8"]
+    from utils.image_utils import to_uint8 as _to_uint8
 
     rng = np.random.default_rng(0)
 
@@ -70,17 +56,7 @@ def test_to_uint8_edge_cases():
     import numpy as np
     from pathlib import Path
 
-    # Load and execute just the _to_uint8 function
-    pipeline_path = Path(__file__).parent.parent / "inference" / "pipeline.py"
-    with open(pipeline_path) as f:
-        content = f.read()
-
-    exec_globals = {"np": np}
-    start_idx = content.find("def _to_uint8(arr):")
-    end_idx = content.find("\nif __name__", start_idx)
-    func_code = content[start_idx:end_idx]
-    exec(func_code, exec_globals)
-    _to_uint8 = exec_globals["_to_uint8"]
+    from utils.image_utils import to_uint8 as _to_uint8
 
     assert _to_uint8(None).shape == (256, 256, 3)
     assert _to_uint8(np.array([])).shape == (256, 256, 3)

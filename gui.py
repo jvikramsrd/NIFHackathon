@@ -920,13 +920,15 @@ class CheckpointPanel(QWidget):
         self._rows: list[tuple[str, QLabel, QLabel]] = []
         try:
             import config
-            stage1_ckpt = f"stage1_{config.STAGE1['encoder']}_best.pth"
+            stage1_ckpt = config.STAGE1_CKPT.name
+            stage2a_ckpt = config.STAGE2A_CKPT.name
         except ImportError:
             stage1_ckpt = "stage1_best.pth"
+            stage2a_ckpt = "stage2a_best.pth"
 
         stages = [
             ("Stage 1", stage1_ckpt),
-            ("Stage 2A", "stage2a_best.pth"),
+            ("Stage 2A", stage2a_ckpt),
         ]
         for label, fname in stages:
             row = QHBoxLayout()
@@ -1113,7 +1115,7 @@ class PipelineTab(QWidget):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems([
             "preprocess", "train_stage1", "train_stage2",
-            "train_all", "evaluate", "infer", "calibrate_stage2a"
+            "train_all", "evaluate", "infer"
         ])
         self.mode_combo.currentTextChanged.connect(self._on_mode_change)
         mode_row.addWidget(lbl)
@@ -1353,8 +1355,6 @@ class PipelineTab(QWidget):
                 "--test_folder", folder,
                 "--out_folder", self.out_label.text(),
             ]
-        elif mode == "calibrate_stage2a":
-            args = ["-m", "utils.calibration"]
         else:
             args = [str(ROOT / "run_pipeline.py"), "--mode", mode,
                     "--data_root", self.data_label.text()]

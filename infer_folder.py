@@ -51,9 +51,9 @@ def infer_folder(test_folder: str, out_base_dir: str):
     log.info("Loading models into VRAM (this happens only once)...")
     try:
         pipe = GeoIntelPipeline(
-            str(CFG.CKPT_DIR / f"stage1_{CFG.STAGE1['encoder']}_best.pth"),
-            str(CFG.CKPT_DIR / "stage2a_best.pth"),
-            str(CFG.CKPT_DIR / f"stage2b_{CFG.STAGE2B['model_variant']}" / "weights" / "best.pt"),
+            str(CFG.STAGE1_CKPT),
+            str(CFG.STAGE2A_CKPT),
+            str(CFG.STAGE2B_CKPT),
         )
     except Exception as e:
         log.error(
@@ -75,7 +75,12 @@ def infer_folder(test_folder: str, out_base_dir: str):
             log.info(f"Source Path      : {raster}")
 
             # Create a unique output subfolder for this specific file
-            out_dir = out_base_path / raster.stem
+            # Keep the sub-folder structure so ``a/scene.tif`` and ``b/scene.tif`` do not overwrite
+            # each other's results.
+            try:
+                out_dir = out_base_path / raster.relative_to(test_folder_path).with_suffix("")
+            except ValueError:
+                out_dir = out_base_path / raster.stem
             out_dir.mkdir(parents=True, exist_ok=True)
 
             # Convert ECW → TIF if needed (deleted after this image is done)
@@ -118,7 +123,7 @@ if __name__ == "__main__":
     ap.add_argument(
         "--test_folder",
         required=True,
-        help="Path to the folder containing raster files (.tif, .tiff, .ecw) (e.g., 'C:/Users/Dell/Downloads/test_images')",
+        help="Path to the folder containing raster files (.tif, .tiff, .ecw) (e.g., '/data/test_images' or 'D:/test_images')",
     )
     ap.add_argument(
         "--out_folder",

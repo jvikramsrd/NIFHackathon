@@ -15,12 +15,15 @@ Handles the exact layout found in cg/ and pb/:
 
 Key behaviours:
   • SHPs are SHARED — one set annotates ALL rasters in the folder
-  • ECW duplicates of TIFs are skipped (TIF preferred)
+  • An ECW is skipped when a TIF of the same ortho is in the folder (TIF preferred)
   • .pyrx, .lock, .aux, .sbx, .sbn, .cpg, .dbf, .prj, .shx ignored
   • Spaces and special chars in filenames handled via pathlib
-  • Every raster open is wrapped in try/except → corrupt files skipped
-  • Every SHP burn is wrapped in try/except → bad geometries skipped
-  • Detailed per-file logging so you know exactly what succeeded/failed
+  • A raster whose processing fails is logged, counted as failed and NOT recorded in the
+    resume checkpoint, so the next run retries it
+  • Overlapping layers are painted building > road > water (see ``_PAINT_PRIORITY``)
+
+Entry points: ``preprocess_dataset_root`` (used by run_pipeline.py) and
+``python -m data.preprocessing``.
 """
 
 import argparse
@@ -29,14 +32,15 @@ import json
 import os
 import re
 import warnings
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from shapely.geometry import box as shapely_box, Polygon
+from shapely.geometry import box as shapely_box
 
 import cv2
 import geopandas as gpd
@@ -49,10 +53,19 @@ import rasterio.transform
 import rasterio.warp
 import rasterio.windows
 from tqdm import tqdm
-from utils.image_utils import to_uint8
+from utils.image_utils import bands_to_rgb, to_uint8
+from utils.raster_io import raster_stretch_params
+from utils.tiling import tile_starts
 from utils.core import get_logger
 
 log = get_logger(__name__)
+
+
+def _imwrite(path, image) -> None:
+    """``cv2.imwrite`` that raises instead of silently returning False (disk full, bad path,
+    read-only folder), so the raster is not recorded as preprocessed with missing files."""
+    if not cv2.imwrite(str(path), image):
+        raise OSError(f"cv2.imwrite failed for {path}")
 
 
 warnings.filterwarnings("ignore")
@@ -83,7 +96,6 @@ def _configure_runtime() -> None:
 
 # Apply once at import time so every rasterio.open() call benefits.
 _configure_runtime()
-
 
 
 def normalise_dbf_value(value) -> str:
@@ -122,20 +134,50 @@ def find_attribute_column(gdf, candidates) -> Optional[str]:
     return None
 
 
+_FLOAT_INT_RE = re.compile(r"^\s*(\d+)\.0+\s*$")
+_NEGATIVE_NUMBER_RE = re.compile(r"^\s*-\s*\d")
+_PLAIN_INT_RE = re.compile(r"^\s*(\d+)\s*$")
+_NUMERIC_TOKEN_RE = re.compile(r"^[0-9_]+$")
+
+
 def canonical_mapped_label(raw_value, value_map: dict, default=None):
-    """Map a raw DBF value to a canonical class label."""
-    raw = normalise_dbf_value(raw_value)
+    """Map a raw DBF value to a canonical class label.
+
+    1. Float-coded / zero-padded integers ('14.0', '01') become '14' / '1'; negative numbers
+       (nodata sentinels such as '-1') are never mapped.
+    2. Exact match on the normalised value (case / punctuation insensitive).
+    3. Otherwise a *token-boundary* match: a map key (>= 3 chars, not numeric) must appear
+       in the value as whole '_'-separated tokens (e.g. 'rcc_roof' -> 'rcc'); the longest
+       such key wins. Numeric codes are never fuzzy-matched, so '13' is not read as '1',
+       and short strings do not match as substrings of long keys.
+    Anything else returns ``default``.
+    """
+    text = "" if raw_value is None else str(raw_value)
+    if _NEGATIVE_NUMBER_RE.match(text):
+        return default  # '-1' / '-999' are nodata sentinels, never the class '1'
+    m = _FLOAT_INT_RE.match(text) or _PLAIN_INT_RE.match(text)
+    if m:
+        text = str(int(m.group(1)))  # '14.0' -> '14', '01' -> '1'
+    raw = normalise_dbf_value(text)
     if not raw:
         return default
 
-    if raw in value_map:
-        return value_map[raw]
+    for key, label in value_map.items():
+        if normalise_dbf_value(key) == raw:
+            return label
 
+    if _NUMERIC_TOKEN_RE.match(raw):
+        return default
+
+    padded = f"_{raw}_"
+    best_len, best_label = 0, default
     for key, label in value_map.items():
         key_norm = normalise_dbf_value(key)
-        if key_norm and (key_norm in raw or raw in key_norm):
-            return label
-    return default
+        if len(key_norm) < 3 or _NUMERIC_TOKEN_RE.match(key_norm):
+            continue
+        if f"_{key_norm}_" in padded and len(key_norm) > best_len:
+            best_len, best_label = len(key_norm), label
+    return best_label
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -145,117 +187,9 @@ def canonical_mapped_label(raw_value, value_map: dict, default=None):
 # Only these extensions are treated as rasters
 RASTER_EXTS = {".tif", ".tiff", ".ecw", ".img", ".vrt", ".jp2"}
 
-# SHP sidecar extensions — never treat as main files
-SHP_SIDECAR = {".dbf", ".prj", ".shx", ".sbn", ".sbx", ".cpg", ".xml"}
-
-# Lock file patterns (regex applied to full filename)
-LOCK_PATTERNS = [
-    r"\.shp\..+\.lock$",  # .shp.DESKTOP-PC.xxx.lock
-    r"\.shp\.ed\.lock$",
-    r"\.shp\.NICNMM\..+\.lock$",
-    r"\.tif\.pyrx$",
-    r"\.ecw\.aux$",
-    r"\.tif\.aux$",
-    r"\.tif\.aux\.xml$",
-]
-
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 1.  FOLDER SCANNER
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def scan_folder(folder: str) -> Tuple[List[Path], List[Path]]:
-    """
-    Scan a folder (cg/ or pb/) and return:
-      (raster_files, shp_files)
-
-    Rules applied:
-      • Skip .pyrx, .aux, .lock and all lock-pattern files
-      • Skip ECW if a same-stem TIF exists (prefer TIF; ECW-only folders are fully supported via auto-conversion)
-      • Skip any file whose stem ends with .shp (sidecar XML)
-      • Handle spaces and special chars correctly via pathlib
-    """
-    folder_path = Path(folder)
-    all_files = [f for f in folder_path.iterdir() if f.is_file()]
-
-    rasters: List[Path] = []
-    shps: List[Path] = []
-    skipped: List[str] = []
-
-    # Collect all TIF stems so we can deduplicate ECW
-    tif_stems: Set[str] = set()
-    for f in all_files:
-        if f.suffix.lower() in {".tif", ".tiff"}:
-            # Handle compound extensions like .tif.pyrx
-            stem = f.name
-            for ext in [".tif", ".tiff"]:
-                if stem.lower().endswith(ext):
-                    stem = stem[: -len(ext)]
-                    break
-            tif_stems.add(stem.lower())
-
-    for f in all_files:
-        name = f.name
-        name_low = name.lower()
-        suffix = f.suffix.lower()
-
-        # Skip lock files by pattern
-        if any(re.search(pat, name, re.IGNORECASE) for pat in LOCK_PATTERNS):
-            skipped.append(f"LOCK     {name}")
-            continue
-
-        # Skip pyramid overviews (compound extension .tif.pyrx)
-        if ".pyrx" in name_low:
-            skipped.append(f"PYRX     {name}")
-            continue
-
-        # Skip .aux stats files
-        if name_low.endswith(".aux") or name_low.endswith(".aux.xml"):
-            skipped.append(f"AUX      {name}")
-            continue
-
-        # Skip SHP sidecar files
-        if suffix in SHP_SIDECAR:
-            continue
-
-        # Skip SHP metadata XML (filename.shp.xml)
-        if ".shp.xml" in name_low:
-            continue
-
-        # Handle SHP files
-        if suffix == ".shp":
-            shps.append(f)
-            continue
-
-        # Handle raster files
-        if suffix in RASTER_EXTS:
-            # Skip ECW if a same-stem TIF already exists
-            if suffix == ".ecw":
-                # strip _3857 suffix that KUTRU has before comparing
-                ecw_stem = f.stem.lower()
-                if ecw_stem in tif_stems or ecw_stem.replace("_3857", "") in tif_stems:
-                    skipped.append(f"ECW_DUP  {name}  (TIF exists)")
-                    continue
-            rasters.append(f)
-
-    log.info(f"\n[Scan] {folder_path.name}/")
-    log.info(f"  Rasters : {len(rasters)}")
-    for r in rasters:
-        log.info(f"    {r.name}  ({r.stat().st_size / 1e9:.1f} GB)")
-    log.info(f"  SHPs    : {len(shps)}")
-    for s in shps:
-        log.info(f"    {s.name}")
-    if skipped:
-        log.info(f"  Skipped : {len(skipped)}")
-        for s in skipped:
-            log.info(f"    {s}")
-
-    return rasters, shps
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 2.  YOLO LABEL FORMATTER  (shared by streaming extractors below)
+# YOLO LABEL FORMATTER  (used by the infrastructure tile extractor)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -287,635 +221,8 @@ def _format_yolo_label(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 3.  MASTER RUNNER  (strip-streamed for 70GB+ rasters)
+# STAGE 2 DATA EXTRACTION  (building crops for 2A, infrastructure tiles for 2B)
 # ─────────────────────────────────────────────────────────────────────────────
-
-
-STRIP_ROWS = 4096  # rows per processing strip — 3.5 GB per strip on 213k-wide TIFs
-
-
-def _raster_info(raster_path: Path):
-    """Return (H, W, crs, transform, meta, dtype, n_bands) without reading pixels.
-
-    The caller must ensure ECW files have already been resolved to a TIF path
-    via ``open_ecw_as_tif()`` before calling this function.
-    """
-    import rasterio as _rio
-    with _rio.open(str(raster_path)) as src:
-        return (
-            src.height,
-            src.width,
-            src.crs,
-            src.transform,
-            src.meta.copy(),
-            src.dtypes[0],
-            src.count,
-        )
-
-
-def _read_strip_rgb(raster_path: Path, row_off: int, strip_h: int) -> np.ndarray:
-    """
-    Read a horizontal strip from a raster without loading the full file.
-    Returns (strip_h, W, 3) uint8 RGB — actual height may be less at the
-    bottom of the image.
-
-    The caller must ensure ECW files have already been resolved to a TIF path
-    (via ``open_ecw_as_tif()``) before calling this function.  The TIF is
-    opened here with rasterio's windowed read API.
-    """
-    with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS",
-                      GDAL_TIFF_INTERNAL_MASK="YES",
-                      GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"):
-        with rasterio.open(str(raster_path)) as src:
-            H, W = src.height, src.width
-            actual_h = min(strip_h, H - row_off)
-            win = rasterio.windows.Window(0, row_off, W, actual_h)  # type: ignore
-            n = src.count
-            if n >= 3:
-                arr = src.read([1, 2, 3], window=win).transpose(1, 2, 0)
-            else:
-                band = src.read(1, window=win)
-                arr = np.stack([band] * 3, axis=-1)
-    if arr.dtype != np.uint8:
-        arr = to_uint8(arr)
-    return arr
-
-
-def _burn_strip_mask(
-    preloaded_shps: list,
-    H_full: int,
-    W_full: int,
-    crs,
-    transform,
-    row_off: int,
-    strip_h: int,
-) -> np.ndarray:
-    import numpy as np
-    import rasterio.features
-
-    actual_h = min(strip_h, H_full - row_off)
-    mask = np.zeros((actual_h, W_full), dtype=np.uint8)
-
-    # Shift the affine transform down by row_off pixels
-    strip_transform = rasterio.transform.from_origin(
-        transform.c,  # west (x origin unchanged)
-        transform.f + row_off * transform.e,  # north shifts down
-        transform.a,  # pixel width
-        -transform.e,  # pixel height (positive value)
-    )
-
-    strip_bounds_minx = transform.c
-    strip_bounds_maxy = transform.f + row_off * transform.e
-    strip_bounds_maxx = transform.c + W_full * transform.a
-    strip_bounds_miny = transform.f + (row_off + actual_h) * transform.e
-
-    from shapely.geometry import box
-
-    strip_box = box(
-        strip_bounds_minx,
-        min(strip_bounds_miny, strip_bounds_maxy),
-        strip_bounds_maxx,
-        max(strip_bounds_miny, strip_bounds_maxy),
-    )
-
-    for class_id, valid_geoms, tree in preloaded_shps:
-        intersecting_indices = tree.query(strip_box)
-
-        shapes_to_rasterize = []
-        for idx in intersecting_indices:
-            geom = valid_geoms[idx]
-            if geom.intersects(strip_box):
-                shapes_to_rasterize.append((geom, class_id))
-
-        if shapes_to_rasterize:
-            try:
-                burned = rasterio.features.rasterize(
-                    shapes_to_rasterize,
-                    out_shape=(actual_h, W_full),
-                    transform=strip_transform,
-                    fill=0,
-                    dtype=np.uint8,
-                    merge_alg=rasterio.enums.MergeAlg.replace,
-                )
-                if burned is not None:
-                    mask = np.where(burned > 0, burned, mask)
-            except Exception:
-                pass
-
-    return mask
-
-
-def _tile_strip(
-    img_strip: np.ndarray,
-    mask_strip: np.ndarray,
-    row_off: int,
-    patch_size: int,
-    overlap: int,
-    out_img_dir: str,
-    out_mask_dir: str,
-    safe_prefix: str,
-    min_fg: float = 0.003,
-    resume: bool = True,
-) -> int:
-    """Tile a single strip into patches. row_off is used in the filename.
-
-    When ``resume=True`` (default), tiles whose output .png file already exists
-    are skipped.  This makes preprocessing resumable: if the process is killed
-    mid-strip the completed tiles are preserved and the next run skips them.
-    """
-    stride = patch_size - overlap
-    H, W = img_strip.shape[:2]
-
-    out_img_dir_p  = Path(out_img_dir)
-    out_mask_dir_p = Path(out_mask_dir)
-
-    # Pre-calculate all valid tile coordinates
-    tiles = []
-    for r in range(0, H, stride):
-        for c in range(0, W, stride):
-            tiles.append((r, c))
-
-    def _process_tile(tile_coords):
-        r, c = tile_coords
-        r2, c2 = min(r + patch_size, H), min(c + patch_size, W)
-        pi = img_strip[r:r2, c:c2]
-        pm = mask_strip[r:r2, c:c2]
-        ph, pw = pi.shape[:2]
-
-        abs_r = row_off + r
-        name = f"{safe_prefix}_{abs_r:06d}_{c:06d}.png"
-
-        # ── Resume: skip tiles already written ──────────────────────────────
-        if resume and (out_img_dir_p / name).exists():
-            return 0  # already done from a previous run
-
-        # ── Foreground filter ────────────────────────────────────────────────
-        # BUGFIX: use actual tile area (ph * pw), NOT patch_size^2.
-        # At tile edges, ph < patch_size and pw < patch_size, so using
-        # patch_size^2 underestimates fg_ratio and incorrectly drops edge
-        # tiles that contain real buildings/roads near the raster boundary.
-        # This bug was silently discarding ~15-20% of edge tiles.
-        actual_area = ph * pw
-        if actual_area == 0:
-            return 0
-            
-        fg_ratio = np.count_nonzero(pm) / actual_area
-        if fg_ratio < min_fg:
-            import random
-            # Keep ~10% of pure background tiles so the model learns "silence"
-            # and doesn't hallucinate buildings everywhere in rural areas.
-            if random.random() > 0.10:
-                return 0
-
-        if ph == patch_size and pw == patch_size:
-            pad_i = pi
-            pad_m = pm
-        else:
-            pad_i = cv2.copyMakeBorder(
-                pi, 0, patch_size - ph, 0, patch_size - pw, cv2.BORDER_REFLECT_101
-            )
-            pad_m = cv2.copyMakeBorder(
-                pm, 0, patch_size - ph, 0, patch_size - pw, cv2.BORDER_REFLECT_101
-            )
-
-        cv2.imwrite(
-            str(out_img_dir_p / name), cv2.cvtColor(pad_i, cv2.COLOR_RGB2BGR)
-        )
-        cv2.imwrite(str(out_mask_dir_p / name), pad_m)
-        return 1
-
-    saved = 0
-    # Use all P-Cores (ThreadPoolExecutor avoids multiprocessing spawn overhead for IO-bound cv2 writes)
-    n_workers = os.cpu_count() or 4
-
-    with ThreadPoolExecutor(max_workers=n_workers) as executor:
-        results = list(
-            tqdm(
-                executor.map(_process_tile, tiles),
-                total=len(tiles),
-                desc="      Tiling",
-                leave=False,
-            )
-        )
-        saved = sum(results)
-
-    return saved
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# RESUME LEDGER  —  tracks which rasters completed successfully
-# ─────────────────────────────────────────────────────────────────────────────
-
-_LEDGER_FILENAME = ".preprocess_ledger.json"
-
-
-def _ledger_path(config) -> Path:
-    """Return the path to the JSON resume ledger file."""
-    return Path(str(config.PATCH_DIR)).parent / _LEDGER_FILENAME
-
-
-def _load_done_ledger(config) -> set:
-    """Load the set of already-completed raster safe_prefix strings.
-
-    The ledger is a JSON array stored at ``_ledger_path(config)``.  Returns
-    an empty set if the file does not exist yet.
-    """
-    import json
-    p = _ledger_path(config)
-    if not p.exists():
-        return set()
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return set(data)
-    except Exception:
-        pass
-    return set()
-
-
-def _mark_raster_done(safe_prefix: str, config) -> None:
-    """Append ``safe_prefix`` to the JSON resume ledger (process-safe).
-
-    Uses a simple sidecar ``.lock`` file for mutual exclusion between the
-    concurrent worker processes spawned by ProcessPoolExecutor.  The lock
-    file is created exclusively (O_CREAT | O_EXCL) with a busy-wait retry
-    so we avoid any external locking library dependency.
-    """
-    import json
-    import time
-
-    p = _ledger_path(config)
-    lock_p = p.with_suffix(".lock")
-
-    # Busy-wait for the lock (max 10 s).
-    deadline = time.monotonic() + 10.0
-    while True:
-        try:
-            # O_CREAT | O_EXCL — fails atomically if the file exists.
-            fd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            break
-        except FileExistsError:
-            if time.monotonic() > deadline:
-                # Give up on locking but still write — worst case a duplicate entry.
-                break
-            time.sleep(0.05)
-
-    try:
-        if p.exists():
-            try:
-                existing = json.loads(p.read_text(encoding="utf-8"))
-                if not isinstance(existing, list):
-                    existing = []
-            except Exception:
-                existing = []
-        else:
-            existing = []
-
-        if safe_prefix not in existing:
-            existing.append(safe_prefix)
-
-        # Atomic write: write to a temp file then replace.
-        tmp_p = p.with_suffix(".tmp")
-        tmp_p.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-        tmp_p.replace(p)
-    finally:
-        try:
-            lock_p.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    log.debug("[Ledger] Marked done: %s", safe_prefix)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# SINGLE RASTER PROCESSOR
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-def _process_single_raster(raster_path, shps, built_up_shp, utility_shps, done_set=None):
-    """Process one raster in a worker process. raster_path is always a TIF."""
-    import gc
-    import os
-    import re
-    import time
-
-    import geopandas as gpd
-    import numpy as np
-    import rasterio
-    from shapely.strtree import STRtree
-    from tqdm import tqdm
-
-    import config
-    from config import INFRA_TYPE_MAP, ROOF_TYPE_MAP, SHP_LAYER_ROLES
-
-    cfg1 = config.STAGE1
-    cfg2a = config.STAGE2A
-    cfg2b = config.STAGE2B
-
-    log.info(f"\n  Processing {raster_path.name} on PID {os.getpid()}")
-
-    try:
-        H, W, crs, transform, meta, dtype, n_bands = _raster_info(raster_path)
-    except Exception as e:
-        log.info(f"    [SKIP] Cannot open {raster_path.name}: {e}")
-        return 0, 0, 0, 1
-
-    ram_gb = H * W * 3 / 1e9
-    log.info(f"    {raster_path.name} : {W:,} x {H:,} px  ({ram_gb:.1f} GB if loaded whole)")
-
-    safe_prefix = re.sub(r"[^\w]", "_", raster_path.stem)[:40]
-
-    if done_set and safe_prefix in done_set:
-        log.info(f"    [SKIP ✓] {raster_path.name} already in ledger")
-        return 0, 0, 0, 0
-
-    mask_tif_path = str(config.TRAIN_MASKS / f"{safe_prefix}_mask.tif")
-    mask_meta = meta.copy()
-    mask_meta.update(count=1, dtype=rasterio.uint8, compress="deflate", predictor=2)
-
-    # Preload and index shapefile geometries
-    log.info(f"    {raster_path.name}: Loading SHP geometries...")
-    preloaded_shps = []
-    for shp_path in shps:
-        stem_low = shp_path.stem.lower().rstrip("_")
-        role = SHP_LAYER_ROLES.get(stem_low)
-        if role is None:
-            for key, val in SHP_LAYER_ROLES.items():
-                if stem_low.startswith(key[:10]):
-                    role = val
-                    break
-        if role is None:
-            continue
-        class_id, _ = role
-        if class_id == 0:
-            continue
-        try:
-            gdf = gpd.read_file(str(shp_path))
-        except Exception:
-            continue
-        if len(gdf) == 0:
-            continue
-        if gdf.crs is not None and crs is not None and gdf.crs != crs:
-            try:
-                gdf = gdf.to_crs(crs)
-            except Exception:
-                pass  # keep original coords; they may still align
-        valid_geoms = []
-        for geom in gdf.geometry:
-            if geom is not None and not geom.is_empty:
-                if not geom.is_valid:
-                    try:
-                        geom = geom.buffer(0)
-                    except Exception:
-                        continue
-                if geom.is_valid:
-                    valid_geoms.append(geom)
-        if valid_geoms:
-            tree = STRtree(valid_geoms)
-            preloaded_shps.append((class_id, valid_geoms, tree))
-
-    patch_size = cfg1["patch_size"]
-    overlap = cfg1["overlap"]
-    strip_advance = STRIP_ROWS - patch_size
-    n_strips = max(1, (H - patch_size + strip_advance - 1) // strip_advance + 1)
-
-    raster_patches = 0
-    with rasterio.open(mask_tif_path, "w", **mask_meta) as mask_dst:
-        for strip_idx in range(n_strips):
-            row_off = strip_idx * strip_advance
-            if row_off >= H:
-                break
-            try:
-                img_strip = _read_strip_rgb(raster_path, row_off, STRIP_ROWS)
-            except Exception as e:
-                log.info(f"    [SKIP strip {strip_idx} on {raster_path.name}] {e}")
-                continue
-
-            actual_h = img_strip.shape[0]
-            mask_strip = _burn_strip_mask(
-                preloaded_shps, H, W, crs, transform, row_off, actual_h
-            )
-
-            write_row_start = 0 if strip_idx == 0 else patch_size
-            write_row_end = actual_h
-            if write_row_end > write_row_start:
-                win = rasterio.windows.Window(
-                    0, row_off + write_row_start, W, write_row_end - write_row_start
-                )
-                mask_dst.write(
-                    mask_strip[write_row_start:write_row_end][np.newaxis], window=win
-                )
-
-            n = _tile_strip(
-                img_strip, mask_strip, row_off, patch_size, overlap,
-                str(config.PATCH_DIR), str(config.MASK_DIR), safe_prefix,
-                min_fg=cfg1.get("min_fg_ratio", 0.01), resume=True,
-            )
-            raster_patches += n
-            pct = min(100, int((row_off + actual_h) / H * 100))
-            log.info(
-                f"    {raster_path.name} | Strip {strip_idx + 1:2d}/{n_strips} | patches={n} [{pct}%]"
-            )
-            del img_strip, mask_strip
-            gc.collect()
-
-    n_crops = _extract_crops_streaming(
-        raster_path, built_up_shp,
-        cfg2a.get("shp_roof_cols", cfg2a["shp_roof_col"]),
-        ROOF_TYPE_MAP, str(config.CROP_DIR),
-        cfg2a["crop_size"], cfg2a["min_crop_px"],
-    )
-
-    n_infra = 0
-    if utility_shps:
-        n_infra = _extract_infra_streaming(
-            raster_path, utility_shps,
-            cfg2b.get("shp_infra_cols", cfg2b["shp_infra_col"]),
-            INFRA_TYPE_MAP, cfg2b["class_names"],
-            str(config.YOLO_DIR / "images"), str(config.YOLO_DIR / "labels"),
-            cfg2b["img_size"],
-            class_buffer_px=cfg2b.get("class_buffer_px"),
-            neg_tile_ratio=cfg2b.get("neg_tile_ratio", 0.0),
-            use_obb=cfg2b.get("use_obb", False),
-        )
-
-    gc.collect()
-    return raster_patches, n_crops, n_infra, 0
-
-
-def preprocess_folder(folder: str, config) -> Dict:
-    """
-    Process one folder (cg/ or pb/) in memory-safe strips.
-
-    For giant TIFs (e.g. 213734x112836 = 72 GB RGB) we never load the full
-    raster. Instead we iterate in STRIP_ROWS-row horizontal bands:
-      1. Read strip RGB    (~2.6 GB per strip)
-      2. Burn mask strip   (~0.9 GB per strip)
-      3. Tile strip        (patches saved to disk)
-      4. Discard both      (GC frees memory)
-      5. Move to next strip
-
-    Peak RAM per raster: ~3.5 GB  (safe for 32 GB)
-
-    **Resumable:** A JSON ledger at ``PATCH_DIR/../.preprocess_ledger.json``
-    records every raster that completed successfully.  On restart, rasters
-    already in the ledger are skipped entirely; individual tiles inside a
-    partially-processed raster are also skipped (file-existence check in
-    ``_tile_strip``).
-
-    **DEFLATE support:** ``_configure_gdal_for_deflate()`` is called at import
-    time.  ``rasterio.Env(GDAL_NUM_THREADS='ALL_CPUS')`` is set inside every
-    strip read, enabling parallel block decompression for DEFLATE/LZW/ZSTD
-    compressed GeoTIFFs.
-    """
-    import gc
-
-    from config import INFRA_TYPE_MAP, ROOF_TYPE_MAP, SHP_LAYER_ROLES
-
-    cfg1 = config.STAGE1
-    cfg2a = config.STAGE2A
-    cfg2b = config.STAGE2B
-
-    rasters, shps = scan_folder(folder)
-    if not rasters:
-        log.warning("No rasters found in %s", folder)
-        return {"rasters": 0, "patches": 0, "crops": 0, "infra": 0}
-
-    shp_by_stem = {s.stem.lower().rstrip("_"): s for s in shps}
-    built_up_shp = shp_by_stem.get("built_up_area_type") or shp_by_stem.get(
-        "built_up_area_typ"
-    )
-    utility_shps = [s for k, s in shp_by_stem.items() if k.startswith("utility")]
-
-    os.makedirs(str(config.PATCH_DIR), exist_ok=True)
-    os.makedirs(str(config.MASK_DIR), exist_ok=True)
-    os.makedirs(str(config.TRAIN_MASKS), exist_ok=True)
-
-    # ── Load resume ledger ───────────────────────────────────────────────────────────
-    done_set = _load_done_ledger(config)
-    if done_set:
-        log.info(
-            "[Resume] Ledger loaded: %d raster(s) already completed — "
-            "they will be skipped.", len(done_set)
-        )
-        log.info("  Completed rasters: %s", sorted(done_set))
-
-    # Filter out fully-done rasters so we don't even submit them to the pool.
-    pending_rasters = []
-    skipped_count = 0
-    for r in rasters:
-        safe_prefix = re.sub(r"[^\w]", "_", r.stem)[:40]
-        if safe_prefix in done_set:
-            log.info("  [SKIP ✓] %s (ledger)", r.name)
-            skipped_count += 1
-        else:
-            pending_rasters.append(r)
-
-    if skipped_count:
-        log.info(
-            "[Resume] Skipping %d completed raster(s); %d remaining.",
-            skipped_count, len(pending_rasters),
-        )
-
-    total_patches = 0
-    total_crops = 0
-    total_infra = 0
-    processed = skipped_count  # count already-done rasters as processed
-    failed = 0
-
-    if not pending_rasters:
-        log.info("[Resume] All rasters already completed. Nothing to do.")
-        return {
-            "folder": str(folder),
-            "rasters": processed,
-            "failed": 0,
-            "patches": 0,
-            "crops": 0,
-            "infra": 0,
-        }
-
-    import multiprocessing
-    import tempfile
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    from utils.ecw_compat import is_ecw, ecw_to_tif, ensure_ecw_driver
-
-    # ── Pre-convert ECW files sequentially in the MAIN process ───────────────
-    # The Hexagon ECW SDK (in QGIS gdal_translate) silently fails when multiple
-    # processes open it at the same time.  Convert ALL ECW files one at a time
-    # before spawning workers, then pass the resulting TIF paths to workers.
-    ecw_temp_dir = None
-    ecw_tif_map: dict = {}  # original ECW Path → converted TIF Path
-
-    ecw_files = [r for r in pending_rasters if is_ecw(r)]
-    if ecw_files:
-        if not ensure_ecw_driver():
-            log.error(
-                "[ECW] No ECW backend — skipping %d ECW raster(s).\n"
-                "  Install QGIS: https://qgis.org/download", len(ecw_files)
-            )
-            pending_rasters = [r for r in pending_rasters if not is_ecw(r)]
-        else:
-            ecw_temp_dir = tempfile.TemporaryDirectory(prefix="geointel_ecw_")
-            tmp_dir = Path(ecw_temp_dir.name)
-            log.info("[ECW] Pre-converting %d ECW file(s) sequentially...", len(ecw_files))
-            failed_ecw = []
-            for ecw_path in ecw_files:
-                try:
-                    ecw_tif_map[ecw_path] = ecw_to_tif(ecw_path, tmp_dir)
-                except Exception as e:
-                    log.error("[ECW] Failed to convert %s: %s", ecw_path.name, e)
-                    failed_ecw.append(ecw_path)
-            pending_rasters = [r for r in pending_rasters if r not in failed_ecw]
-
-    # Workers get TIF paths (ECW paths replaced by their converted TIFs)
-    work_items = [ecw_tif_map.get(r, r) for r in pending_rasters]
-
-    max_workers = multiprocessing.cpu_count() or 4
-    log.info("  Spawning ProcessPoolExecutor with %d workers...", max_workers)
-
-    try:
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(
-                    _process_single_raster, tif_path, shps,
-                    built_up_shp, utility_shps, done_set
-                ): (orig_path, tif_path)
-                for orig_path, tif_path in zip(pending_rasters, work_items)
-            }
-            for future in as_completed(futures):
-                orig_path, tif_path = futures[future]
-                try:
-                    p, c, i, f = future.result()
-                    total_patches += p
-                    total_crops += c
-                    total_infra += i
-                    failed += f
-                    if f == 0:
-                        processed += 1
-                        safe_prefix = re.sub(r"[^\w]", "_", orig_path.stem)[:40]
-                        _mark_raster_done(safe_prefix, config)
-                except Exception as e:
-                    log.error("[CRASH] %s: %s", orig_path.name, e)
-                    import traceback; traceback.print_exc()
-                    failed += 1
-    finally:
-        if ecw_temp_dir is not None:
-            try:
-                ecw_temp_dir.cleanup()
-                log.info("[ECW] Temp TIFs deleted.")
-            except Exception:
-                pass
-
-    return {
-        "folder": str(folder),
-        "rasters": processed,
-        "failed": failed,
-        "patches": total_patches,
-        "crops": total_crops,
-        "infra": total_infra,
-    }
-
 
 
 def _extract_crops_streaming(
@@ -930,13 +237,9 @@ def _extract_crops_streaming(
     if built_up_shp is None or not built_up_shp.exists():
         return 0
 
-    try:
-        import geopandas as gpd
+    import geopandas as gpd
 
-        gdf = gpd.read_file(str(built_up_shp))
-    except Exception as e:
-        log.info(f"      [SKIP crops] {e}")
-        return 0
+    gdf = gpd.read_file(str(built_up_shp))
 
     saved = 0
     import re
@@ -944,121 +247,141 @@ def _extract_crops_streaming(
     stem = re.sub(r"[^\w]", "_", raster_path.stem)[:50]
     folder_name = re.sub(r"[^\w]", "_", raster_path.parent.name)[:30]
 
-    try:
-        from pathlib import Path
+    from pathlib import Path
 
-        import cv2
-        import numpy as np
-        import rasterio
+    import cv2
+    import numpy as np
+    import rasterio
 
-        with rasterio.open(str(raster_path)) as src:
-            crs = src.crs
-            H, W = src.height, src.width
+    with rasterio.open(str(raster_path)) as src:
+        crs = src.crs
+        H, W = src.height, src.width
+        stretch = raster_stretch_params(src)  # per-raster 8-bit mapping (None for uint8)
 
-            if gdf.crs and gdf.crs != crs:
-                try:
-                    gdf = gdf.to_crs(crs)
-                except Exception:
-                    pass
-
-            # gdf.iterrows builds a fresh Series per row — slow on 10K+ buildings.
-            # Pull the columns we need into native arrays once, then iterate.
-            geoms_arr = gdf.geometry.values
-            roof_candidates = list(roof_col) if isinstance(roof_col, (list, tuple)) else [roof_col]
-            roof_candidates.extend(["Roof_type", "roof_type", "type", "Type"])
-            actual_roof_col = find_attribute_column(gdf, roof_candidates)
-            if actual_roof_col:
-                types_arr = gdf[actual_roof_col].astype(object).values
-            else:
-                log.warning(
-                    "      [WARN crops] No rooftop type column found in %s; "
-                    "writing crops as Other", built_up_shp.name
-                )
-                types_arr = np.full(len(gdf), "other", dtype=object)
-
-            # Pre-resolve the label for every distinct raw type once. The
-            # original code re-ran the dict + substring fallback per row.
-            label_cache: dict = {}
-
-            def _label_for(raw: str) -> str:
-                norm_raw = normalise_dbf_value(raw)
-                if norm_raw in label_cache:
-                    return label_cache[norm_raw]
-                lbl = canonical_mapped_label(norm_raw, roof_type_map, default="Other")
-                lbl = lbl or "Other"
-                label_cache[norm_raw] = lbl
-                return lbl
-
-            # GDAL Dataset is not thread-safe, so reads stay on the main thread.
-            # The encode+write step (cv2.imwrite) releases the GIL, so we
-            # background it onto a small thread pool to overlap with the next
-            # tile's read.
-            from concurrent.futures import ThreadPoolExecutor
-            from tqdm import tqdm
-
-            pool = ThreadPoolExecutor(max_workers=os.cpu_count() or 4)
-            futures = []
-            label_dir_cache: dict = {}
-
+        if crs is None:
+            log.warning("      %s: raster has no CRS - assuming the shapefile matches it", raster_path.name)
+        elif gdf.crs and gdf.crs != crs:
             try:
-                for idx in range(len(geoms_arr)):
-                    geom = geoms_arr[idx]
-                    if geom is None or geom.is_empty:
+                gdf = gdf.to_crs(crs)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Cannot reproject {built_up_shp.name} from {gdf.crs} to {crs}: {exc}"
+                ) from exc
+        elif not gdf.crs:
+            log.warning("      %s has no CRS - assuming it matches the raster", built_up_shp.name)
+
+        # gdf.iterrows builds a fresh Series per row — slow on 10K+ buildings.
+        # Pull the columns we need into native arrays once, then iterate.
+        geoms_arr = gdf.geometry.values
+        roof_candidates = list(roof_col) if isinstance(roof_col, (list, tuple)) else [roof_col]
+        roof_candidates.extend(["Roof_type", "roof_type", "type", "Type"])
+        actual_roof_col = find_attribute_column(gdf, roof_candidates)
+        if actual_roof_col:
+            types_arr = gdf[actual_roof_col].astype(object).values
+        else:
+            log.warning(
+                "      [WARN crops] No rooftop type column found in %s; "
+                "writing crops as Other", built_up_shp.name
+            )
+            types_arr = np.full(len(gdf), "other", dtype=object)
+
+        # Pre-resolve the label for every distinct raw type once. The
+        # original code re-ran the dict + substring fallback per row.
+        label_cache: dict = {}
+        unmapped_roof: dict = {}
+
+        def _label_for(raw) -> str:
+            key = "" if raw is None else str(raw)
+            if key in label_cache:
+                return label_cache[key]
+            lbl = canonical_mapped_label(key, roof_type_map, default=None)
+            if lbl is None:
+                unmapped_roof[key] = unmapped_roof.get(key, 0) + 1
+                lbl = "Other"
+            label_cache[key] = lbl
+            return lbl
+
+        # GDAL Dataset is not thread-safe, so reads stay on the main thread.
+        # The encode+write step (cv2.imwrite) releases the GIL, so we
+        # background it onto a small thread pool to overlap with the next
+        # tile's read.
+        from concurrent.futures import ThreadPoolExecutor
+        from tqdm import tqdm
+
+        pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        futures = []
+        n_failed = 0
+        label_dir_cache: dict = {}
+
+        try:
+            for idx in range(len(geoms_arr)):
+                geom = geoms_arr[idx]
+                if geom is None or geom.is_empty:
+                    continue
+
+                raw_type = types_arr[idx] if idx < len(types_arr) else "other"
+                label = _label_for(raw_type)
+                label_dir = label_dir_cache.get(label)
+                if label_dir is None:
+                    label_dir = Path(out_dir) / label
+                    label_dir.mkdir(parents=True, exist_ok=True)
+                    label_dir_cache[label] = label_dir
+
+                try:
+                    minx, miny, maxx, maxy = geom.bounds
+                    r1, c1 = src.index(minx, maxy)
+                    r2, c2 = src.index(maxx, miny)
+                    if r1 > r2:
+                        r1, r2 = r2, r1
+                    if c1 > c2:
+                        c1, c2 = c2, c1
+                    r1, r2 = max(0, min(r1, r2)), min(H, max(r1, r2))
+                    c1, c2 = max(0, min(c1, c2)), min(W, max(c1, c2))
+                    if r2 - r1 < min_px or c2 - c1 < min_px:
                         continue
 
-                    raw_type = types_arr[idx] if idx < len(types_arr) else "other"
-                    label = _label_for(raw_type)
-                    label_dir = label_dir_cache.get(label)
-                    if label_dir is None:
-                        label_dir = Path(out_dir) / label
-                        label_dir.mkdir(parents=True, exist_ok=True)
-                        label_dir_cache[label] = label_dir
+                    win = rasterio.windows.Window(c1, r1, c2 - c1, r2 - r1)
+                    n_b = src.count
+                    if n_b >= 3:
+                        crop = src.read([1, 2, 3], window=win).transpose(1, 2, 0)
+                    else:
+                        band = src.read(1, window=win)
+                        crop = np.stack([band] * 3, axis=-1)
 
-                    try:
-                        minx, miny, maxx, maxy = geom.bounds
-                        r1, c1 = src.index(minx, maxy)
-                        r2, c2 = src.index(maxx, miny)
-                        if r1 > r2:
-                            r1, r2 = r2, r1
-                        if c1 > c2:
-                            c1, c2 = c2, c1
-                        r1, r2 = max(0, min(r1, r2)), min(H, max(r1, r2))
-                        c1, c2 = max(0, min(c1, c2)), min(W, max(c1, c2))
-                        if r2 - r1 < min_px or c2 - c1 < min_px:
-                            continue
+                    if crop.dtype != np.uint8:
+                        crop = to_uint8(crop, stretch)
 
-                        win = rasterio.windows.Window(c1, r1, c2 - c1, r2 - r1)
-                        n_b = src.count
-                        if n_b >= 3:
-                            crop = src.read([1, 2, 3], window=win).transpose(1, 2, 0)
-                        else:
-                            band = src.read(1, window=win)
-                            crop = np.stack([band] * 3, axis=-1)
+                    crop = cv2.resize(
+                        crop, (crop_size, crop_size), interpolation=cv2.INTER_AREA
+                    )
+                    out_p = str(label_dir / f"{folder_name}_bldg{idx:06d}_{stem}.png")
+                    bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
+                    futures.append(pool.submit(cv2.imwrite, out_p, bgr))
+                    saved += 1
+                except Exception as exc:
+                    n_failed += 1
+                    log.debug("crop %d of %s failed: %s", idx, raster_path.name, exc)
 
-                        if crop.dtype != np.uint8:
-                            crop = _to_uint8(crop)
+            # Drain the write queue.
+            for f in futures:
+                try:
+                    if not f.result():
+                        n_failed += 1
+                        saved -= 1
+                except Exception:
+                    n_failed += 1
+                    saved -= 1
+        finally:
+            pool.shutdown(wait=True)
 
-                        crop = cv2.resize(
-                            crop, (crop_size, crop_size), interpolation=cv2.INTER_AREA
-                        )
-                        out_p = str(label_dir / f"{folder_name}_bldg{idx:06d}_{stem}.png")
-                        bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
-                        futures.append(pool.submit(cv2.imwrite, out_p, bgr))
-                        saved += 1
-                    except Exception:
-                        pass
-
-                # Drain the write queue.
-                for f in futures:
-                    try:
-                        f.result()
-                    except Exception:
-                        pass
-            finally:
-                pool.shutdown(wait=True)
-
-    except Exception as e:
-        log.info(f"      [SKIP crops] Cannot open raster: {e}")
+        if n_failed:
+            log.warning("      %d building crop(s) of %s could not be written", n_failed, raster_path.name)
+        if unmapped_roof:
+            top = sorted(unmapped_roof.items(), key=lambda kv: -kv[1])[:5]
+            log.warning(
+                "      %s: %d roof-type value(s) are not in ROOF_TYPE_MAP and were labelled 'Other' "
+                "(top: %s)", built_up_shp.name, sum(unmapped_roof.values()), top,
+            )
 
     return saved
 
@@ -1100,14 +423,10 @@ def _extract_infra_streaming(
     folder_name = re.sub(r"[^\w]", "_", raster_path.parent.name)[:30]
     safe_prefix = f"{folder_name}_" + re.sub(r"[^\w]", "_", raster_path.stem)[:40]
 
-    try:
-        with rasterio.open(str(raster_path)) as src:
-            crs = src.crs
-            geo_transform = src.transform
-            H, W = src.height, src.width
-    except Exception as e:
-        log.info(f"      [SKIP infra] {e}")
-        return 0
+    with rasterio.open(str(raster_path)) as src:
+        crs = src.crs
+        geo_transform = src.transform
+        H, W = src.height, src.width
 
     from collections import defaultdict
 
@@ -1119,14 +438,16 @@ def _extract_infra_streaming(
     # Pre-resolve every raw type to a class id once. ``infra_type_map`` lookups
     # ran per row before, including the substring fallback.
     _cid_cache: dict = {}
+    unmapped_infra: dict = {}
 
     def _cid_for(raw: str) -> int:
-        norm_raw = normalise_dbf_value(raw)
-        if norm_raw in _cid_cache:
-            return _cid_cache[norm_raw]
-        cls_name = canonical_mapped_label(norm_raw, infra_type_map, default=None)
-        cid = cls_to_id.get(cls_name, -1) if cls_name else -1
-        _cid_cache[norm_raw] = cid
+        if raw in _cid_cache:
+            return _cid_cache[raw]
+        cls_name = canonical_mapped_label(raw, infra_type_map, default=None)
+        cid = cls_to_id.get(str(cls_name).lower(), -1) if cls_name else -1
+        if cid < 0 and raw:
+            unmapped_infra[raw] = unmapped_infra.get(raw, 0) + 1
+        _cid_cache[raw] = cid
         return cid
 
     for shp_path in utility_shps:
@@ -1135,11 +456,13 @@ def _extract_infra_streaming(
         except Exception:
             continue
 
-        if gdf.crs and gdf.crs != crs:
+        if crs is not None and gdf.crs and gdf.crs != crs:
             try:
                 gdf = gdf.to_crs(crs)
-            except Exception:
-                continue
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Cannot reproject {shp_path.name} from {gdf.crs} to {crs}: {exc}"
+                ) from exc
 
         # iterrows materialises a Series per row; use the underlying arrays.
         geoms_arr = gdf.geometry.values
@@ -1178,6 +501,13 @@ def _extract_infra_streaming(
             except Exception:
                 continue
 
+    if unmapped_infra:
+        top = sorted(unmapped_infra.items(), key=lambda kv: -kv[1])[:5]
+        log.warning(
+            "      %d utility feature(s) have a type that is not in INFRA_TYPE_MAP and were "
+            "skipped (top: %s)", sum(unmapped_infra.values()), top,
+        )
+
     if not infra_objects:
         log.info("      No infrastructure features found")
         return 0
@@ -1195,7 +525,13 @@ def _extract_infra_streaming(
         # Snap to nearest existing tile if close (within half tile)
         merged = False
         for etr, etc in list(tile_contents.keys()):
-            if abs(tr - etr) < half and abs(tc - etc) < half:
+            # Merge only into a tile that really contains the object: the origin of a tile
+            # clamped at the raster edge can be up to half a tile away from the object's
+            # ideal origin yet not cover it.
+            if (
+                abs(tr - etr) < half and abs(tc - etc) < half
+                and etr <= pr < etr + tile_size and etc <= pc < etc + tile_size
+            ):
                 tile_contents[(etr, etc)].append((cid, pc, pr))
                 merged = True
                 break
@@ -1208,21 +544,32 @@ def _extract_infra_streaming(
     # safe to background it onto a small thread pool.
     from concurrent.futures import ThreadPoolExecutor as _Pool
 
-    write_pool = _Pool(max_workers=os.cpu_count() or 4)
+    write_pool = _Pool(max_workers=min(8, os.cpu_count() or 4))
     write_futures = []
 
     def _write_tile(img_path, bgr, lbl_path, label_text):
-        cv2.imwrite(img_path, bgr)
+        _imwrite(img_path, bgr)
         Path(lbl_path).write_text(label_text)
+
+    objs_arr = np.asarray(infra_objects, dtype=np.int64)  # columns: class_id, px_col, px_row
 
     try:
         with rasterio.open(str(raster_path)) as src:
             n_b = src.count
-            for (tr, tc), pts in tile_contents.items():
+            stretch = raster_stretch_params(src)  # per-raster 8-bit mapping (None for uint8)
+            for (tr, tc), _own_pts in tile_contents.items():
                 r2, c2 = min(tr + tile_size, H), min(tc + tile_size, W)
                 ph, pw = r2 - tr, c2 - tc
                 if ph <= 0 or pw <= 0:
                     continue
+                # Label EVERY object whose centre lies inside this tile, not only the ones
+                # that were merged into it: a visible but unlabelled object would be a
+                # false-negative training target.
+                inside = (
+                    (objs_arr[:, 1] >= tc) & (objs_arr[:, 1] < tc + pw)
+                    & (objs_arr[:, 2] >= tr) & (objs_arr[:, 2] < tr + ph)
+                )
+                pts = [(int(_k), int(_pc), int(_pr)) for _k, _pc, _pr in objs_arr[inside]]
 
                 try:
                     win = rasterio.windows.Window(tc, tr, pw, ph)  # type: ignore
@@ -1232,7 +579,7 @@ def _extract_infra_streaming(
                         band = src.read(1, window=win)
                         tile = np.stack([band] * 3, axis=-1)
                     if tile.dtype != np.uint8:
-                        tile = _to_uint8(tile)
+                        tile = to_uint8(tile, stretch)
                 except Exception:
                     continue
 
@@ -1248,13 +595,19 @@ def _extract_infra_streaming(
                     else:
                         buf = buffer_px
 
-                    cx = (pc - tc) / pw
-                    cy = (pr - tr) / ph
-                    bw = (buf * 2) / pw
-                    bh = (buf * 2) / ph
-                    cx = max(0.0, min(1.0, cx))
-                    cy = max(0.0, min(1.0, cy))
-                    lines.append(_format_yolo_label(cid, cx, cy, bw, bh, use_obb=use_obb))
+                    # Fixed-size box around the centroid, clipped to the tile.
+                    bx1 = max(0.0, (pc - buf - tc) / pw)
+                    bx2 = min(1.0, (pc + buf - tc) / pw)
+                    by1 = max(0.0, (pr - buf - tr) / ph)
+                    by2 = min(1.0, (pr + buf - tr) / ph)
+                    if bx2 <= bx1 or by2 <= by1:
+                        continue
+                    lines.append(
+                        _format_yolo_label(
+                            cid, (bx1 + bx2) / 2.0, (by1 + by2) / 2.0, bx2 - bx1, by2 - by1,
+                            use_obb=use_obb,
+                        )
+                    )
 
                 bgr = cv2.cvtColor(tile, cv2.COLOR_RGB2BGR)
                 write_futures.append(write_pool.submit(
@@ -1269,6 +622,8 @@ def _extract_infra_streaming(
             if neg_tile_ratio > 0:
                 import random
 
+                # Deterministic per raster: same negatives on every run.
+                random = random.Random(zlib.crc32(safe_prefix.encode("utf-8")))
                 n_neg = max(1, int(len(tile_contents) * neg_tile_ratio))
                 occupied = set(tile_contents.keys())
                 neg_count = 0
@@ -1300,7 +655,7 @@ def _extract_infra_streaming(
                             band = src.read(1, window=win)
                             tile = np.stack([band] * 3, axis=-1)
                         if tile.dtype != np.uint8:
-                            tile = _to_uint8(tile)
+                            tile = to_uint8(tile, stretch)
                     except Exception:
                         continue
 
@@ -1321,12 +676,10 @@ def _extract_infra_streaming(
                 if neg_count > 0:
                     log.info(f"      Negative tiles: {neg_count} (no-infra background)")
 
-        # Drain queued writes before we return.
+        # Drain queued writes before we return; a failed write must surface (the raster is
+        # then not recorded as done) instead of silently leaving tiles without images/labels.
         for f in write_futures:
-            try:
-                f.result()
-            except Exception:
-                pass
+            f.result()
     finally:
         write_pool.shutdown(wait=True)
 
@@ -1415,6 +768,33 @@ def _is_noise_file(path: Path) -> bool:
     return False
 
 
+_CRS_SUFFIX_RE = re.compile(r"[_\-]?(?:epsg[_\-]?)?(?:3857|4326|3395|326\d{2}|327\d{2})$")
+
+
+def _ortho_key(path: Path) -> str:
+    """Stem without a trailing CRS code, e.g. ``VILLAGE_3857`` -> ``village``."""
+    return _CRS_SUFFIX_RE.sub("", path.stem.lower())
+
+
+def _drop_duplicate_ecw(rasters: list[Path]) -> list[Path]:
+    """Skip an .ecw when a non-ECW raster of the same ortho (same stem up to a CRS suffix)
+    is in the same folder: processing both would write the same imagery twice under
+    different names and leak it across the raster-level train/val split."""
+    groups: dict[str, list[Path]] = {}
+    for p in rasters:
+        groups.setdefault(_ortho_key(p), []).append(p)
+    kept: list[Path] = []
+    for group in groups.values():
+        non_ecw = [p for p in group if p.suffix.lower() != ".ecw"]
+        if non_ecw and len(non_ecw) < len(group):
+            skipped = [p.name for p in group if p.suffix.lower() == ".ecw"]
+            log.info("Skipping duplicate ECW %s (same ortho as %s)", skipped, [p.name for p in non_ecw])
+            kept.extend(non_ecw)
+        else:
+            kept.extend(group)
+    return sorted(kept)
+
+
 def discover_processing_units(root: Path) -> list[ProcessingUnit]:
     root = Path(root)
     units: list[ProcessingUnit] = []
@@ -1436,7 +816,7 @@ def discover_processing_units(root: Path) -> list[ProcessingUnit]:
             units.append(
                 ProcessingUnit(
                     folder=current,
-                    rasters=sorted(rasters),
+                    rasters=_drop_duplicate_ecw(rasters),
                     shapefiles=sorted(shapefiles),
                 )
             )
@@ -1444,10 +824,34 @@ def discover_processing_units(root: Path) -> list[ProcessingUnit]:
 
 
 def _safe_prefix(path: Path) -> str:
-    return re.sub(r"[^\w]+", "_", path.stem)[:80].strip("_") or "raster"
+    """Unique-per-raster filename prefix: ``<parent folder>_<stem>``.
+
+    Including the folder prevents two rasters with the same stem (e.g. ``ortho.tif``
+    in different villages) from overwriting each other's patches.
+    """
+    stem = re.sub(r"[^\w]+", "_", path.stem)[:50].strip("_")
+    folder = re.sub(r"[^\w]+", "_", path.parent.name)[:30].strip("_")
+    return "_".join(x for x in (folder, stem) if x) or "raster"
 
 
-def _load_vector_layer(shp_path: Path, target_crs, class_id: int) -> VectorLayer | None:
+_LINE_TYPES = {"LineString", "MultiLineString", "LinearRing"}
+_POINT_TYPES = {"Point", "MultiPoint"}
+
+
+def _load_vector_layer(
+    shp_path: Path,
+    target_crs,
+    class_id: int,
+    pixel_size: float | None = None,
+    line_buffer_px: float = 0.0,
+    point_buffer_px: float = 0.0,
+) -> VectorLayer | None:
+    """Load a shapefile as a rasterisable layer.
+
+    Lines and points would otherwise burn as 1-pixel labels (a real road/stream is tens
+    of pixels wide), so when ``pixel_size`` (CRS units per pixel) is given they are
+    buffered by ``line_buffer_px`` / ``point_buffer_px`` pixels.
+    """
     if class_id <= 0:
         return None
     try:
@@ -1467,6 +871,11 @@ def _load_vector_layer(shp_path: Path, target_crs, class_id: int) -> VectorLayer
         if geom is None or geom.is_empty:
             geometries.append(None)
             continue
+        if pixel_size:
+            if geom.geom_type in _LINE_TYPES and line_buffer_px > 0:
+                geom = geom.buffer(line_buffer_px * pixel_size)
+            elif geom.geom_type in _POINT_TYPES and point_buffer_px > 0:
+                geom = geom.buffer(point_buffer_px * pixel_size)
         if not geom.is_valid:
             try:
                 geom = geom.buffer(0)
@@ -1481,7 +890,9 @@ def _load_vector_layer(shp_path: Path, target_crs, class_id: int) -> VectorLayer
         return None
     spatial_index = None
     try:
-        spatial_index = gdf.sindex
+        # Built from the FINAL geometries (after validity fixes and line/point buffering) so
+        # that a buffered feature whose centre-line lies just outside a tile is still found.
+        spatial_index = gpd.GeoSeries(list(geometries)).sindex
     except Exception:
         pass
     return VectorLayer(
@@ -1493,36 +904,26 @@ def _load_vector_layer(shp_path: Path, target_crs, class_id: int) -> VectorLayer
 
 
 def _iter_tile_windows(width: int, height: int, patch_size: int, stride: int) -> Iterable[rasterio.windows.Window]:
+    """Training windows: every window lies fully inside the raster (the last row/column is
+    flush with the far edge), so there are no mostly-black padded tail windows. Only a
+    raster smaller than one patch yields a (boundless, zero-padded) window."""
     patch_size = int(patch_size)
     stride = max(1, int(stride))
-    row_starts = list(range(0, max(height, 1), stride))
-    col_starts = list(range(0, max(width, 1), stride))
-    row_starts.append(max(0, height - patch_size))
-    col_starts.append(max(0, width - patch_size))
-    row_starts = sorted(set(max(0, min(height - 1 if height else 0, r)) for r in row_starts))
-    col_starts = sorted(set(max(0, min(width - 1 if width else 0, c)) for c in col_starts))
-    seen: set[tuple[int, int]] = set()
-    for row in row_starts:
-        for col in col_starts:
-            key = (row, col)
-            if key in seen:
-                continue
-            seen.add(key)
+    for row in tile_starts(height, patch_size, stride):
+        for col in tile_starts(width, patch_size, stride):
             yield rasterio.windows.Window(col_off=col, row_off=row, width=patch_size, height=patch_size)
 
 
-def _read_rgb_window(src: rasterio.io.DatasetReader, window: rasterio.windows.Window) -> np.ndarray:
+def _read_rgb_window(
+    src: rasterio.io.DatasetReader, window: rasterio.windows.Window, stretch=None
+) -> np.ndarray:
+    """One window as uint8 RGB. ``stretch`` is the per-raster mapping from
+    ``raster_stretch_params`` (None for uint8 rasters), so every window of a 12-bit / float
+    raster is scaled identically (and identically to inference)."""
     band_count = min(3, src.count)
     indexes = list(range(1, band_count + 1))
     data = src.read(indexes=indexes, window=window, boundless=True, fill_value=0)
-    if data.ndim == 2:
-        data = data[np.newaxis, ...]
-    if data.shape[0] == 1:
-        data = np.repeat(data, 3, axis=0)
-    elif data.shape[0] == 2:
-        data = np.concatenate([data, data[:1]], axis=0)
-    data = np.moveaxis(data, 0, -1)
-    return to_uint8(data)
+    return to_uint8(bands_to_rgb(data), stretch)
 
 
 def _query_indices(layer: VectorLayer, tile_box):
@@ -1537,6 +938,13 @@ def _query_indices(layer: VectorLayer, tile_box):
             return range(len(layer.geometries))
 
 
+# Overlap priority when layers of different classes cover the same pixel. Layers are burned
+# lowest priority first, so the LAST painted class wins: building > road/bridge/rail > water.
+# (A bridge over water is road; a house over a road polygon is a house.) This is independent
+# of shapefile filenames.
+_PAINT_PRIORITY = {3: 0, 2: 1, 1: 2}
+
+
 def _rasterize_window(
     src_transform,
     layers: Sequence[VectorLayer],
@@ -1546,7 +954,7 @@ def _rasterize_window(
     mask = np.zeros((patch_size, patch_size), dtype=np.uint8)
     tile_transform = rasterio.windows.transform(window, src_transform)
     tile_box = shapely_box(*rasterio.windows.bounds(window, src_transform))
-    for layer in layers:
+    for layer in sorted(layers, key=lambda l: _PAINT_PRIORITY.get(l.class_id, -1)):
         shapes = []
         for idx in _query_indices(layer, tile_box):
             geom = layer.geometries[int(idx)]
@@ -1595,6 +1003,29 @@ def _raster_checkpoint_key(raster_path: Path, root: Path) -> str:
         return raster_path.name
 
 
+def _keep_background_tile(name: str, keep_fraction: float = 0.10) -> bool:
+    """Deterministically keep ~``keep_fraction`` of pure-background tiles.
+
+    Hash-based (not RNG-based) so repeated / resumed / parallel runs make the same
+    decision for the same tile, independent of processing order.
+    """
+    return (zlib.crc32(name.encode("utf-8")) % 10_000) < int(keep_fraction * 10_000)
+
+
+def _role_seg_id(role_map: Mapping[str, object] | None, shp_path: Path, role_key: str) -> int:
+    if not role_map:
+        return -1
+    raw = role_map.get(shp_path.stem.lower())
+    if raw is None:
+        raw = role_map.get(role_key)
+    if isinstance(raw, (tuple, list)):
+        raw = raw[0]
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return -1
+
+
 def process_raster(
     raster_path: Path,
     shapefiles: Sequence[Path],
@@ -1602,7 +1033,17 @@ def process_raster(
     role_map: Mapping[str, object] | None = None,
     patch_size: int = 512,
     overlap: float = 0.20,
+    extract_stage2: bool = True,
+    min_fg_ratio: float = 0.003,
+    line_buffer_px: float = 3.0,
+    point_buffer_px: float = 6.0,
 ) -> dict:
+    """Write Stage-1 patches/masks for one raster and (optionally) the Stage-2A
+    crops and Stage-2B YOLO tiles.
+
+    Errors in any step propagate to the caller so the raster is NOT recorded as
+    complete in the resume checkpoint.
+    """
     resolved_roles = _resolve_role_map(role_map)
     stride = max(1, patch_size - int(round(patch_size * overlap)))
     images_dir = output_root / "patches"
@@ -1613,19 +1054,18 @@ def process_raster(
     skipped_background = 0
     layer_cache: list[VectorLayer] = []
     built_up_shp = None
-    utility_shps = []
+    utility_shps: list[Path] = []
+    prefix = _safe_prefix(raster_path)
 
     with rasterio.open(str(raster_path)) as src:
         target_crs = src.crs
+        _t = src.transform
+        # CRS units per pixel (geometric mean, valid for any CRS / non-square pixels).
+        pixel_size = float(abs(_t.a * _t.e - _t.b * _t.d) ** 0.5) or None
         for shp_path in shapefiles:
             role_key = _normalize_name(shp_path.stem)
-            
-            raw_role = role_map.get(shp_path.stem.lower()) or role_map.get(role_key) if role_map else None
-            if isinstance(raw_role, tuple):
-                seg_id, _ = raw_role
-            else:
-                seg_id = -1
-                
+            seg_id = _role_seg_id(role_map, shp_path, role_key)
+
             if seg_id == 1 or "built_up" in role_key:
                 built_up_shp = shp_path
             if seg_id == 0 and "utility" in role_key:
@@ -1634,68 +1074,76 @@ def process_raster(
             class_id = resolved_roles.get(role_key)
             if class_id is None or class_id <= 0:
                 continue
-            layer = _load_vector_layer(shp_path, target_crs, class_id)
+            layer = _load_vector_layer(
+                shp_path, target_crs, class_id,
+                pixel_size=pixel_size,
+                line_buffer_px=line_buffer_px,
+                point_buffer_px=point_buffer_px,
+            )
             if layer is not None:
                 layer_cache.append(layer)
-        if not layer_cache:
-            return {"raster": str(raster_path), "saved": 0, "skipped_background": 0, "layers": 0, "crops": 0, "infra": 0}
-        prefix = _safe_prefix(raster_path)
-        src_transform = src.transform
-        
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        import random
-        
-        def _process_single_window(window, image):
-            mask = _rasterize_window(src_transform, layer_cache, window, patch_size)
-            if not np.any(mask):
-                if random.random() > 0.10:
+
+        if layer_cache:
+            src_transform = src.transform
+            stretch = raster_stretch_params(src)  # None for uint8 rasters
+
+            def _process_single_window(window, image):
+                mask = _rasterize_window(src_transform, layer_cache, window, patch_size)
+                row = int(window.row_off)
+                col = int(window.col_off)
+                name = f"{prefix}_{row:06d}_{col:06d}.png"
+                # Near-empty tiles (foreground < min_fg_ratio, incl. completely empty ones)
+                # are kept only for a deterministic ~10 % so the model still sees plain
+                # background without it dominating the training set.
+                fg_ratio = np.count_nonzero(mask) / mask.size
+                if fg_ratio < min_fg_ratio and not _keep_background_tile(name):
                     return 0
-            row = int(window.row_off)
-            col = int(window.col_off)
-            name = f"{prefix}_{row:06d}_{col:06d}.png"
-            cv2.imwrite(str(images_dir / name), cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
-            cv2.imwrite(str(masks_dir / name), mask)
-            return 1
-            
-        # Bound thread pool to avoid massive contention when many processes run
-        with ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) // 4)) as pool:
+                _imwrite(images_dir / name, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+                _imwrite(masks_dir / name, mask)
+                return 1
+
             import concurrent.futures
-            from tqdm import tqdm
-            
-            futures = set()
-            with tqdm(desc=f"    {raster_path.name[:20]} patches", leave=False) as pbar:
-                for window in _iter_tile_windows(src.width, src.height, patch_size, stride):
-                    image = _read_rgb_window(src, window)
-                    f = pool.submit(_process_single_window, window, image)
-                    futures.add(f)
-                    
-                    # Bound memory usage by blocking if queue gets too large
-                    while len(futures) > 50:
-                        done, futures = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
-                        for d in done:
-                            res = d.result()
-                            if res == 0:
-                                skipped_background += 1
-                            else:
-                                saved += 1
-                            pbar.update(1)
-                
-                # Drain remaining
-                for f in concurrent.futures.as_completed(futures):
-                    res = f.result()
-                    if res == 0:
-                        skipped_background += 1
-                    else:
-                        saved += 1
-                    pbar.update(1)
+
+            # Bound the thread pool: many raster processes run side by side.
+            with ThreadPoolExecutor(max_workers=max(2, (os.cpu_count() or 4) // 4)) as pool:
+                futures: set = set()
+
+                def _collect(done_set):
+                    nonlocal saved, skipped_background
+                    for d in done_set:
+                        if d.result() == 0:
+                            skipped_background += 1
+                        else:
+                            saved += 1
+
+                with tqdm(desc=f"    {raster_path.name[:20]} patches", leave=False) as pbar:
+                    for window in _iter_tile_windows(src.width, src.height, patch_size, stride):
+                        image = _read_rgb_window(src, window, stretch)
+                        futures.add(pool.submit(_process_single_window, window, image))
+                        # Bound memory usage by blocking if the queue gets too large.
+                        while len(futures) > 50:
+                            done, futures = concurrent.futures.wait(
+                                futures, return_when=concurrent.futures.FIRST_COMPLETED
+                            )
+                            _collect(done)
+                            pbar.update(len(done))
+                    done = set(futures)
+                    for f in concurrent.futures.as_completed(done):
+                        pass
+                    _collect(done)
+                    pbar.update(len(done))
 
     n_crops = 0
     n_infra = 0
-    try:
+    if extract_stage2:
         import config as CFG
+
         if built_up_shp is not None:
             raw = CFG.SHP_LAYER_ROLES.get(built_up_shp.stem.lower(), (1, "type"))
-            roof_col = raw[1] if isinstance(raw, tuple) else "type"
+            role_col = raw[1] if isinstance(raw, tuple) else "type"
+            # Explicit roof columns first (Roof_type, bldg_type, ...): the generic 'type'
+            # column of the layer role map is only the last resort.
+            roof_col = [*CFG.STAGE2A.get("shp_roof_cols", ()), role_col]
             n_crops = _extract_crops_streaming(
                 raster_path=raster_path,
                 built_up_shp=built_up_shp,
@@ -1714,14 +1162,15 @@ def process_raster(
                 infra_col=infra_col,
                 infra_type_map=CFG.INFRA_TYPE_MAP,
                 class_names=CFG.STAGE2B.get("class_names", ["transformer", "well", "overhead_tank"]),
-                out_img_dir=str(output_root / "yolo_infra" / "images" / "train"),
-                out_label_dir=str(output_root / "yolo_infra" / "labels" / "train"),
+                # Flat layout; train.write_yolo_yaml() splits it into train/ and val/.
+                out_img_dir=str(output_root / "yolo_infra" / "images"),
+                out_label_dir=str(output_root / "yolo_infra" / "labels"),
                 tile_size=int(CFG.STAGE2B.get("img_size", 640)),
                 buffer_px=int(CFG.STAGE2B.get("buffer_px", 20)),
                 class_buffer_px=dict(CFG.STAGE2B.get("class_buffer_px", {})),
+                neg_tile_ratio=float(CFG.STAGE2B.get("neg_tile_ratio", 0.0)),
+                use_obb=bool(CFG.STAGE2B.get("use_obb", False)),
             )
-    except Exception as e:
-        log.error(f"Failed to extract Stage 2 data for {raster_path.name}: {e}")
 
     gc.collect()
     return {
@@ -1734,6 +1183,11 @@ def process_raster(
     }
 
 
+# Bump whenever the content written by process_raster changes, so rasters preprocessed by an
+# older version are regenerated instead of being skipped by the resume checkpoint.
+PREPROCESS_VERSION = 3  # 3: per-raster 8-bit stretch for 12/16-bit and float rasters
+
+
 def preprocess_dataset_root(
     data_root: str | Path,
     output_root: str | Path | None = None,
@@ -1742,12 +1196,23 @@ def preprocess_dataset_root(
     role_map: Mapping[str, object] | None = None,
     resume: bool = True,
     checkpoint_name: str = ".preprocess_checkpoint.json",
+    min_fg_ratio: float = 0.003,
+    line_buffer_px: float = 3.0,
+    point_buffer_px: float = 6.0,
 ) -> dict:
     _configure_runtime()
     data_root = Path(data_root)
     output_root = Path(output_root) if output_root is not None else DEFAULT_DATA_ROOT
     checkpoint_path = output_root / checkpoint_name
     state = _load_checkpoint(checkpoint_path) if resume else {}
+    stale = [k for k, v in state.items() if not isinstance(v, dict) or v.get("version") != PREPROCESS_VERSION]
+    if stale:
+        log.warning(
+            "%d raster(s) in %s were preprocessed by an older version and will be regenerated. "
+            "Delete the old patches/, patch_masks/, building_crops/ and yolo_infra/ folders first, "
+            "otherwise stale files from the previous windowing/labelling stay in the dataset.",
+            len(stale), checkpoint_path,
+        )
     units = discover_processing_units(data_root)
     if not units:
         return {
@@ -1776,13 +1241,18 @@ def preprocess_dataset_root(
                 "mtime_ns": raster_path.stat().st_mtime_ns,
                 "patch_size": int(patch_size),
                 "overlap": float(overlap),
+                "min_fg_ratio": float(min_fg_ratio),
+                "line_buffer_px": float(line_buffer_px),
+                "point_buffer_px": float(point_buffer_px),
+                "version": PREPROCESS_VERSION,
             }
             if resume and state.get(key) == meta:
                 continue
             tasks.append((raster_path, unit.shapefiles, key, meta))
 
     if tasks:
-        max_workers = os.cpu_count() or 4
+        # Each raster process also runs its own (bounded) thread pool.
+        max_workers = max(1, min(8, (os.cpu_count() or 4) // 2))
         with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
             future_to_task = {
                 executor.submit(
@@ -1793,6 +1263,9 @@ def preprocess_dataset_root(
                     role_map=role_map,
                     patch_size=patch_size,
                     overlap=overlap,
+                    min_fg_ratio=min_fg_ratio,
+                    line_buffer_px=line_buffer_px,
+                    point_buffer_px=point_buffer_px,
                 ): t for t in tasks
             }
             
@@ -1845,12 +1318,20 @@ def build_preprocess_parser() -> argparse.ArgumentParser:
 def preprocess_main(argv: Sequence[str] | None = None) -> int:
     args = build_preprocess_parser().parse_args(argv)
     no_resume = args.no_resume or args.clean
+    # Without the layer-role map, utility layers are never collected (no Stage 2B data) and
+    # bridge/railway layers are ignored; use the project map, as run_pipeline.py does.
+    import config as _CFG
+
     summary = preprocess_dataset_root(
         data_root=args.data_root,
         output_root=args.output_root,
         patch_size=args.patch_size,
         overlap=args.overlap,
+        role_map=_CFG.SHP_LAYER_ROLES,
         resume=not no_resume,
+        min_fg_ratio=float(_CFG.STAGE1.get("min_fg_ratio", 0.003)),
+        line_buffer_px=float(_CFG.STAGE1.get("line_buffer_px", 3.0)),
+        point_buffer_px=float(_CFG.STAGE1.get("point_buffer_px", 6.0)),
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

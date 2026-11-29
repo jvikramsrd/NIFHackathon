@@ -48,3 +48,23 @@ The overall structure of the analytical pipeline ensures predictable data propag
  ↳ Invokes `utils/inference.py` for scale-invariant sliding window segmentation
  ↳ Routes spatial map to `utils/postprocess.py` for DenseCRF polishing and geometry extraction
  ↳ Concludes by emitting unified `.shp` outputs containing structural and infrastructural inferences.
+
+---
+
+## Status update (post code-review fixes)
+
+The file references above (`models/stage1_segmentation.py`, `models/stage2_models.py`,
+`train/train_stage*.py`) were consolidated into `models.py` and `train.py`. Items from the
+sections above that changed:
+
+- **CRS mismatch in preprocessing** — a failed `to_crs()` no longer falls through silently.
+  Stage 2A/2B extraction raises (the raster is then *not* recorded as done in the resume
+  checkpoint); the legacy strip tiler skips the layer with a warning.
+- **`_gather_context_polygons` / TTA exception swallowing** — both functions were removed in
+  the consolidation, so these items no longer apply.
+- **Dimension mismatch resize in `dataset.py`** — unchanged (nearest-neighbour resize of masks
+  only); still worth validating the patch/mask pairs produced by preprocessing.
+- **Checkpoint paths** — defined once in `config.py` (`STAGE1_CKPT`, `STAGE2A_CKPT`,
+  `STAGE2B_CKPT`) and used by training, inference, GUI and export.
+- **Checkpoint loading** — strict (`utils.core.load_checkpoint_strict`); incompatible or old
+  checkpoints now raise instead of silently loading nothing.

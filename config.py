@@ -85,11 +85,7 @@ elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
 else:
     DEVICE = torch.device("cpu")
     AMP_DTYPE = torch.float32
-FAST_TTA = False  # True = 2-scale×4-fold (8 passes); False = 3-scale×8-fold (24 passes, more accurate)
-# Enable model ensemble at inference: combines Stage2A predictions from multiple trained checkpoints.
-# Set to True when multiple stage2a_*.pth checkpoints are available in CKPT_DIR.
-ENSEMBLE_INFERENCE = False
-NUM_WORKERS = 8
+NUM_WORKERS = min(8, os.cpu_count() or 4)  # never more loader workers than CPUs
 PIN_MEMORY = True
 PREFETCH_FACTOR = 4
 PERSISTENT_WORKERS = True
@@ -200,29 +196,13 @@ STAGE1 = dict(
     num_classes=4,
     class_names=['background', 'building', 'road', 'waterbody'],
     class_colors=[(0, 0, 0), (255, 0, 0), (128, 128, 128), (0, 0, 255)],
-    shp_class_col='type',
-    shp_class_map={'building': 1, 'road': 2, 'waterbody': 3},
-    # MAnet + MiT-B5: maximum accuracy build for the 16 GB A4000.
-    # - MAnet decoder (Position-wise Attention + Multi-scale Feature Aggregation)
-    #   sharpens irregular boundaries — rural building outlines, lake edges,
-    #   variable-width roads — which a plain Unet decoder smears.
-    # - MiT-B5 transformer encoder (~82M): highest capacity in the MiT family.
-    #   +1-2% mIoU vs MiT-B4 on dense urban/rural datasets (SegFormer paper table 4).
-    #   Peak activation at 512px + bf16 + batch=2 = ~11 GB — fits A4000 with grad_accum=16.
-    #   If VRAM is tight, revert to encoder='mit_b4' with batch_size=4, grad_accum=8.
-    # Note: smp's UnetPlusPlus *rejects* all MiT encoders (hardcoded check in
-    # decoders/unetplusplus/model.py). If you ever want true UnetPlusPlus,
-    # switch encoder to 'efficientnet-b4' (~21M params, even faster).
-    # Note: MiT encoders in smp do NOT expose set_grad_checkpointing — the
-    # training script's try/except falls through silently. With MAnet+MiT-B5
-    # at 512px in bf16 the activation peak is ~12-13 GB at batch=2+accum=16,
-    # effective batch 32 — tight but viable.
-    # Speed-optimized config:
+    # MAnet + MiT-B4 (batch 4 x grad_accum 8 = effective batch 32).
+    # Note: smp's UnetPlusPlus rejects all MiT encoders. For UnetPlusPlus use e.g.
+    # encoder='efficientnet-b4'.
     arch='MAnet',
-    encoder='mit_b4',  # Swapped to mit_b4 per user request
+    encoder='mit_b4',
     encoder_weights='imagenet',
     in_channels=3,
-    decoder_attention_type='scse',
     patch_size=512,
     patch_sizes=None,  # Disabled multi-scale training to speed up dataset loading
     overlap=102,
@@ -243,23 +223,16 @@ STAGE1 = dict(
     boundary_weight=0.20,
     lovasz_weight=0.40,   # primary mIoU optimiser — keep dominant
     dice_weight=0.15,     # NEW: Dice loss for stable gradient near convergence
-    touching_weight=0.0,  # disabled — watershed postprocess handles instance separation
     focal_gamma=3.0,
     # ── CLASS WEIGHTS: higher weight on road (thin objects) and waterbody
     # Background at 0.20 (was 0.40) — reduced further since near-BG patches
-    # are now filtered by min_fg_ratio=0.003, so background CE signal is less critical.
+    # are filtered by min_fg_ratio=0.003 (only ~10 % of such tiles are kept), so the
+    # background CE signal is less critical.
     class_weights=[0.20, 2.00, 5.50, 3.00],
     label_smoothing=0.06,
-    # ── EMA: ON. SWA: OFF.
-    # SWA BN update at end of training requires a full pass in train() mode —
-    # this conflicts with EMA restore and produces incorrect BN statistics
-    # when both are active simultaneously. EMA already provides weight averaging.
-    use_swa=False,
-    swa_lr=1.5e-5,
-    swa_start_frac=0.75,
+    # ── EMA: ON (weight averaging used for validation and the saved checkpoint).
     use_ema=True,
     ema_decay=0.9999,
-    drop_path_rate=0.3,
     val_fraction=0.15,
     seed=42,
     min_building_area_px=80,
@@ -279,12 +252,18 @@ STAGE1 = dict(
     crf_bi_w=10.0,
     crf_pos_xy_std=3.0,
     crf_pos_w=3.0,
-    neg_tile_ratio=0.15,
     # ── MIN FG RATIO: raised from 1e-6 to 0.003 (0.3%)
     # 1e-6 effectively kept ALL patches including 99.9% background tiles.
     # 0.003 is permissive enough to keep edge-of-village tiles but filters
     # tiles that are pure background — reduces training noise significantly.
     min_fg_ratio=0.003,
+    # Touching buildings are split only where the distance-transform peaks differ by more than
+    # this many pixels from the saddle between them (flat ridges = one building).
+    building_seed_prominence_px=1.5,
+    # Linear (centre-line) and point layers are buffered by this many PIXELS when rasterised
+    # for training; otherwise they become 1-pixel labels. Road/stream polygons are unaffected.
+    line_buffer_px=3.0,
+    point_buffer_px=6.0,
     inference_batch_size=12,
 )
 # --- Stage 2A: Rooftop Classification ---
@@ -303,42 +282,23 @@ STAGE2A = dict(
     lr=5e-5,
     epochs=60,               # Maintained at 60 epochs
     label_smoothing=0.05,
-    mixup_alpha=0.4,
-    cutmix_alpha=1.0,
     weight_decay=1e-4,
-    grad_accum=2,            # Adjusted to maintain effective batch 48
-    # Validation TTA: 8 folds × 3 scales → single batched forward per scale.
-    tta_steps=8,
-    # Per-class confidence thresholds.
-    # NOTE: These were recalibrated after removing the ArcFace /4.0 hardcoded
-    # temperature. The old code returned cosine*(s/4) at inference \u2014 now it
-    # returns cosine*s (full scale). With s=32 the softmax outputs are more
-    # peaked, so probabilities for the top class approach ~1.0 more quickly.
-    # Thresholds remain as calibrated empirical values \u2014 re-run calibration
-    # (utils/calibration.py) after training to fine-tune per your dataset split.
-    # Tin and Other are rare \u2192 lower threshold to improve recall on minority classes.
+    grad_accum=2,            # effective batch 32 x 2 = 64
+    # Per-crop contrast normalisation: 'luminance' keeps roof colour, 'per_channel' erases it.
+    # Must be the same at training and inference (a retrain is needed when changed).
+    crop_contrast_mode='luminance',
+    # Per-class softmax confidence thresholds applied at inference: a roof
+    # predicted below its class threshold is reported as 'Other'.
+    # Tin and Other are rare -> lower threshold to improve recall on minority classes.
     stage2a_conf_thresh={'RCC': 0.45, 'Tiled': 0.50, 'Tin': 0.42, 'Other': 0.35},
-    use_arcface=True,
-    arcface_s=32.0,  # slightly higher scale: tighter margin for 4-class problem
-    arcface_m=0.55,
-    use_sam=True,
-    sam_rho=0.05,
-    sam_adaptive=True,
     use_randaugment=True,
     randaugment_n=2,
     randaugment_m=9,  # stronger augmentation magnitude: rooftop textures benefit
-    drop_path_rate=0.4,
     use_ema=True,
     ema_decay=0.9995,
-    # Ensemble inference: list of checkpoint names to load for multi-model ensemble.
-    # Add 'stage2a_best_v2.pth' etc. after training second model with different seed.
-    # Leave empty list to use single model.
-    ensemble_ckpts=[],
     # Class-balanced sampling: oversample rare classes during training.
     # Addresses severe class imbalance in SVAMITVA (mostly RCC, few Tin/Other).
     use_balanced_sampler=True,
-    # Temperature scaling calibration (run utils/calibration.py after training).
-    temperature=1.0,  # set by calibrate_and_save() after training
 )
 # --- Stage 2B: Infrastructure Detection ---
 STAGE2B = dict(
@@ -396,25 +356,20 @@ STAGE2B = dict(
     conf_thresh=0.08,  # lower global floor: per-class thresholds do the real filtering
     iou_thresh=0.60,
     max_det=1500,  # raised: dense villages can have many transformers/wells
-    overlap=512,
+    # Tile overlap (px) at inference. Must exceed the largest object box
+    # (transformer buffer 100px -> 200px box) so every object lies fully inside
+    # at least one tile; duplicates are removed by NMS across tiles.
+    overlap=256,
     class_buffer_px={'transformer': 100, 'overhead_tank': 80, 'well': 40},
-    context_classes=('building', 'road', 'waterbody'),
-    context_buffer_px=128,
+    # Number of tiles sent through the detector per forward pass at inference.
+    inference_batch_size=8,
+    # Fraction of extra empty (no-object) tiles written per positive tile for Stage 2B training.
     neg_tile_ratio=0.3,
-    # Lower sigma (sharper Gaussian decay) helps closely-spaced small objects
-    # retain their score rather than being heavily attenuated by neighbours.
-    soft_nms_sigma=0.40,
+    # Suppress cross-class duplicates when merging detections from overlapping tiles.
     agnostic_nms=True,
-    use_sahi=True,
-    # SAHI: smaller slices + higher overlap → +2-4% mAP on small objects.
-    # GREEDYNMM post-process: more accurate than NMM for overlapping small objects
-    # (published +1.5% mAP@0.5 in SAHI benchmark on VisDrone dataset).
-    sahi_slice_size=480,   # smaller than before: better for wells (~15-30px)
-    sahi_overlap_ratio=0.50,  # higher overlap: reduces missed objects at tile seams
-    sahi_postprocess_type='GREEDYNMM',  # upgraded from NMM
     # Per-class confidence thresholds (lowered for better recall on rare objects):
-    # Transformers are more common and distinctive → higher threshold OK.
-    # Wells are small and subtle → low threshold, rely on context gating.
+    # transformers are more common and distinctive -> higher threshold; wells are small and
+    # subtle -> low threshold. Applied in InfrastructureDetector.predict.
     class_conf_thresh={
         'transformer': 0.18,
         'overhead_tank': 0.10,
@@ -430,3 +385,14 @@ from types import MappingProxyType
 STAGE1 = MappingProxyType(STAGE1)    # type: ignore[assignment]
 STAGE2A = MappingProxyType(STAGE2A)  # type: ignore[assignment]
 STAGE2B = MappingProxyType(STAGE2B)  # type: ignore[assignment]
+
+# ── Canonical checkpoint locations (single source of truth) ──────────────────
+# train.py writes these, and run_pipeline / infer_folder / gui / export_models read them.
+STAGE1_CKPT = CKPT_DIR / f"stage1_{STAGE1['encoder']}_best.pth"
+STAGE2A_CKPT = CKPT_DIR / "stage2a_best.pth"
+# Full training state (weights, optimizer, scheduler, EMA, epoch) written every epoch for `--resume`.
+STAGE1_LAST_CKPT = CKPT_DIR / f"stage1_{STAGE1['encoder']}_last.pth"
+STAGE2A_LAST_CKPT = CKPT_DIR / "stage2a_last.pth"
+STAGE2B_RUN_DIR = CKPT_DIR / f"stage2b_{STAGE2B['model_variant']}"
+STAGE2B_CKPT = STAGE2B_RUN_DIR / "weights" / "best.pt"
+

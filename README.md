@@ -13,14 +13,13 @@ INPUT: SVAMITVA drone orthophoto (GeoTIFF / ECW) + Annotation Shapefiles
          ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │  STAGE 1 — Semantic Segmentation                                     │
-│  Architecture : Unet + scSE attention                                │
+│  Architecture : MAnet decoder                                        │
 │  Encoder      : MixTransformer B4 (mit_b4) — faster production fit  │
-│  Input        : 512×512 patches, multi-scale (256/512/768)           │
+│  Input        : 512×512 patches                                      │
 │  Output       : 4-class mask → Background / Building / Road / Water  │
-│  Loss         : TriLoss [Lovász-Softmax + Dice + Focal + Boundary +  │
-│                 Instance-Touching Separation]                        │
-│  Inference    : 3-scale TTA (0.875×, 1.0×, 1.25×) × D4 symmetry     │
-│  Post-process : Watershed separation + DenseCRF + Morphology         │
+│  Loss         : TriLoss [Focal + Lovász-Softmax + Boundary + Dice]   │
+│  Inference    : Gaussian-blended sliding window                      │
+│  Post-process : Morphology + vectorisation (DenseCRF optional)       │
 └──────────────────────┬───────────────────────────────────────────────┘
                        │
          ┌─────────────┴─────────────┐
@@ -29,9 +28,9 @@ INPUT: SVAMITVA drone orthophoto (GeoTIFF / ECW) + Annotation Shapefiles
 ┌────────────────────────┐     ┌──────────────────────────────┐
 │  STAGE 2A              │     │  STAGE 2B                    │
 │  Rooftop Classifier    │     │  Infrastructure Detector     │
-│  ConvNeXt V2 Large     │     │  YOLO11-OBB                  │
-│  + ArcFace Head        │     │  + SAHI Sliced Inference     │
-│  224×224 crops         │     │  1280×1280 tiles             │
+│  ConvNeXt V2 Base      │     │  YOLO11 (AABB / OBB)         │
+│  + GeM pooling head    │     │  + tiled inference + NMS     │
+│  256×256 crops         │     │  768×768 tiles               │
 │                        │     │                              │
 │  Classes:              │     │  Classes:                    │
 │   RCC / Tiled /        │     │   Transformer / Well /       │
@@ -134,7 +133,7 @@ ECW is a proprietary Hexagon format that requires a special GDAL build. The pipe
 > `conda install -c conda-forge libgdal-ecw` will fail — this package was removed from conda-forge
 > because Hexagon's SDK cannot be freely redistributed. OSGeo4W is the easiest workaround.
 
-**Optional — dense CRF boundary refinement** (requires C++ build tools):
+**Optional — dense CRF boundary refinement** (set `STAGE1["crf_inference"]=True`) (requires C++ build tools):
 ```bash
 pip install pydensecrf2
 ```
@@ -184,9 +183,9 @@ This installs two console commands:
 
 | Stage | Model | Input | Batch | NVIDIA A4000 | Apple M2 Max (96 GB unified) |
 |-------|-------|-------|-------|--------------|-------------------------------|
-| 1 — Segmentation | Unet mit_b4 | 512×512 | 8 | ~12 GB | ~16 GB unified |
-| 2A — Classification | ConvNeXt V2 Large | 224×224 | 32 | ~7.8 GB | ~8 GB unified |
-| 2B — Detection | YOLOv11l | 1280×1280 | 4 | ~5.5 GB | ~7 GB unified |
+| 1 — Segmentation | MAnet mit_b4 | 512×512 | 4 | ~12 GB | ~16 GB unified |
+| 2A — Classification | ConvNeXt V2 Base | 256×256 | 32 | ~7.8 GB | ~8 GB unified |
+| 2B — Detection | YOLOv11l | 768×768 | 8 | ~5.5 GB | ~7 GB unified |
 
 ---
 
@@ -281,6 +280,8 @@ Column mappings (`type`, `road_type`, `Utility_Ty`, etc.) are in `config.py` →
 NIFHackathon/
 ├── config.py                      # Hardware, paths, hyperparameters, class maps
 ├── run_pipeline.py                # Master CLI (preprocess/train/evaluate/infer)
+├── train.py                       # Training for all stages (python train.py --stage 1|2a|2b)
+├── models.py                      # Stage1Module + TriLoss, RooftopClassifier, InfrastructureDetector
 ├── gui.py                         # Desktop operator console (PyQt6)
 ├── infer_folder.py                # Standalone batch inference script
 ├── export_models.py               # ONNX export utility
@@ -303,32 +304,24 @@ NIFHackathon/
 │   ├── preprocessing.py           # TIF slicing, SHP burning, YOLO label gen
 │   └── dataset.py                 # PyTorch Datasets + Albumentations pipelines
 │
-├── models/
-│   ├── stage1_segmentation.py     # MAnet + MiT-B4 + TriLoss + TTA
-│   └── stage2_models.py           # ConvNeXt V2 + ArcFace + YOLO-OBB + SAHI
-│
-├── train/
-│   ├── train_stage1.py            # EMA, SWA, grad checkpointing (SAM available, off by default)
-│   └── train_stage2.py            # Classifier + YOLO training loops + data extraction
-│
 ├── inference/
 │   └── pipeline.py                # Batched multi-stage inference + shapefile export
 │
 ├── utils/
-│   ├── hardware.py                # Multi-backend setup, AMP, EMA, VRAM stats
+│   ├── core.py                    # Logger, seeding/device setup, atomic + strict checkpoint IO
 │   ├── image_utils.py             # Shared to_uint8() image normalisation
 │   ├── inference.py               # Shared sliding-window inference with Gaussian weight map
-│   ├── sam.py                     # Sharpness-Aware Minimisation optimiser
-│   ├── metrics.py                 # mIoU, Dice, per-class IoU
-│   ├── postprocess.py             # DenseCRF, watershed, morphology, vectorisation
-│   ├── checkpointing.py           # Atomic checkpoint save/load
-│   ├── logger.py                  # Structured logging + crash recovery
+│   ├── metrics.py                 # mIoU (absent classes excluded), Dice, per-class IoU
+│   ├── tiling.py                  # Tile starts + streaming band accumulator (numpy only)
+│   ├── splits.py                  # Raster-level, class-covering train/val selection
+│   ├── detections.py              # Cross-tile NMS + clipped-fragment removal (numpy only)
+│   ├── postprocess.py             # DenseCRF (optional), morphology, vectorisation
 │   ├── window.py                  # Gaussian blending + cosine spline window
 │   └── ecw_compat.py              # ECW → GeoTIFF auto-conversion (rasterio / gdal_translate / osgeo)
 │
 └── tests/
     ├── test_config_values.py      # Config value assertions
-    ├── test_core_components.py    # Unit tests for core pipeline components
+    ├── test_core_components.py    # Loss, detector, NMS merge, splits, YOLO yaml, checkpoint loading
     └── test_data_prep_and_rasterization.py  # Preprocessing unit tests
 ```
 
@@ -338,22 +331,22 @@ NIFHackathon/
 
 | Feature | Stage | Impact |
 |---------|-------|--------|
-| Unet + scSE decoder attention | 1 | Channel + spatial recalibration on skip features |
-| Lovász-Softmax loss | 1 | Directly optimises mIoU |
-| Instance-touching separation loss | 1 | Prevents adjacent buildings merging |
-| Watershed instance separation | 1 | Clean split of touching footprints |
-| Percentile normalization (2nd–98th) | 1 | Robust to satellite radiometric outliers |
-| Full 192 px tile overlap | 1 | Eliminates border blending artefacts |
-| CRF 10 iterations | 1 | Boundary convergence (5 was insufficient) |
-| min_fg_ratio 0.01 | 1 train | Filters near-empty training patches |
-| ArcFace angular-margin head | 2A | Better RCC vs Tiled discrimination |
-| ArcFace m=0.55 (from config) | 2A | Correct margin — was silently hardcoded 0.50 |
-| Per-class conf thresholds (Stage 2A) | 2A | RCC=0.45 / Tiled=0.55 / Tin=0.50 / Other=0.40 |
-| SAHI sliced inference | 2B | 640 px slices — detects small wells at tile edges |
-| SAHI overlap 40% | 2B | Larger context for boundary objects |
-| Soft-NMS σ=0.5 | 2B | Proper box suppression (was 0.9 — near-disabled) |
-| Well conf threshold 0.10 | 2B | Eliminates false-positive well flood (was 0.03) |
-| FAST_TTA flag | 1 | Toggle: 8-pass fast vs 24-pass accurate TTA |
+| MAnet decoder | 1 | Multi-scale attention for irregular building/road boundaries |
+| Lovász-Softmax + Dice + Boundary + Focal loss | 1 | Directly optimises mIoU and sharpens polygon edges |
+| EMA weights, AMP, grad accumulation, warmup + cosine LR | 1, 2A | Stable training at effective batch 32 |
+| Raster-level train/val splits | 1, 2A, 2B | No geographic leakage between train and validation |
+| Weighted sampling for rare roof classes | 2A | Improves Tin / Other recall |
+| Identical crop preprocessing at train and inference | 2A | Validation accuracy reflects real inference accuracy |
+| Per-class confidence thresholds (fallback to Other) | 2A | RCC=0.45 / Tiled=0.50 / Tin=0.42 / Other=0.35 |
+| Overlapping detection tiles + cross-tile NMS | 2B | Objects on tile seams are found once, not duplicated |
+| Per-class confidence thresholds | 2B | Well=0.08 / Overhead tank=0.10 / Transformer=0.18 |
+| Band-wise streaming inference | 1 | Peak RAM ~ C·patch·W instead of C·H·W (no full probability volume) |
+| Per-blob watershed with h-maxima seeds | 1 | Result independent of raster size; flat ridges (rectangles, L, T) stay whole; no building is deleted |
+| Polygon filters in pixels, converted by pixel size | 1 | Same thresholds at any GSD / CRS |
+| Explicit overlap priority building > road > water | 1 | Label no longer depends on shapefile file names |
+| Line / point layers buffered by N px | 1 | Centre-lines and wells are not 1-pixel labels |
+| Class-covering raster split + macro-F1 selection | 2A, 2B | Rare classes are present in validation and drive checkpoint choice |
+| Strict checkpoint loading | all | Mismatched or old checkpoints fail loudly instead of silently running random weights |
 
 ---
 
@@ -365,23 +358,35 @@ All hyperparameters live in `config.py`:
 |-----------|-------|-------|
 | `DEVICE` | auto | cuda → mps → cpu, auto-detected |
 | `AMP_DTYPE` | auto | bf16 (CUDA) · fp16 (MPS) · fp32 (CPU) |
-| `FAST_TTA` | `False` | True = 8 passes, False = 24 passes (more accurate) |
-| `STAGE1["arch"]` | `Unet` | smp decoder; MiT encoders are not compatible with `UnetPlusPlus` |
-| `STAGE1["encoder"]` | `mit_b4` | Production speed/accuracy balance |
-| `STAGE1["patch_size"]` | `512` | Training patch size |
-| `STAGE1["overlap"]` | `192` | Tile overlap for seamless stitching |
-| `STAGE1["batch_size"]` | `8` | ×4 grad accum = effective batch 32 (SAM off) |
-| `STAGE1["epochs"]` | `80` | Default fine-tuning length for pretrained mit_b4 |
-| `STAGE1["use_sam"]` | `False` | Enabling doubles per-iter cost and forces grad_accum=1 |
-| `STAGE1["crf_iter"]` | `10` | CRF iterations at inference |
-| `STAGE1["class_weights"]` | `[0.30,1.80,4.50,2.20]` | Road 4.5× to force thin path connectivity |
-| `STAGE1["min_fg_ratio"]` | `0.01` | Drop training patches with <1% foreground |
-| `STAGE2A["arcface_m"]` | `0.55` | Angular margin for rooftop classification |
-| `STAGE2A["stage2a_conf_thresh"]` | per-class dict | RCC=0.45, Tiled=0.55, Tin=0.50, Other=0.40 |
-| `STAGE2B["sahi_overlap_ratio"]` | `0.40` | Slice overlap for SAHI inference |
-| `STAGE2B["soft_nms_sigma"]` | `0.5` | Gaussian NMS decay factor |
-| `STAGE2B["class_conf_thresh"]["well"]` | `0.10` | Minimum confidence to emit a well detection |
-| `STAGE2B["agnostic_nms"]` | `True` | Suppress cross-class duplicates |
+| `STAGE1["arch"]` / `["encoder"]` | `MAnet` / `mit_b4` | smp decoder + encoder |
+| `STAGE1["patch_size"]` / `["overlap"]` | `512` / `102` | Training patch size; inference tile overlap |
+| `STAGE1["batch_size"]` × `["grad_accum"]` | `4` × `8` | Effective batch 32 |
+| `STAGE1["epochs"]` | `60` | Warmup + cosine schedule, EMA weights are validated and saved |
+| `STAGE1["class_weights"]` | `[0.20,2.00,5.50,3.00]` | Road 5.5× to force thin path connectivity |
+| `STAGE1["min_fg_ratio"]` | `0.003` | Near-empty patches are dropped (10 % kept deterministically) |
+| `STAGE1["crf_inference"]` | `False` | Enable DenseCRF at inference (needs `pydensecrf`) |
+| `STAGE2A["stage2a_conf_thresh"]` | per-class dict | Below threshold → `Other` |
+| `STAGE2A["use_balanced_sampler"]` | `True` | Class-balanced sampling for training |
+| `STAGE2B["img_size"]` / `["overlap"]` | `768` / `256` | Inference tile size / overlap (px) |
+| `STAGE2B["class_conf_thresh"]` | per-class dict | Minimum confidence per detected class |
+| `STAGE2B["iou_thresh"]` / `["agnostic_nms"]` | `0.60` / `True` | YOLO NMS and cross-tile merge |
+| `STAGE1_CKPT`, `STAGE2A_CKPT`, `STAGE2B_CKPT` | derived | Single source of truth for checkpoint paths |
+
+### Data-preparation notes
+
+- **Re-run preprocessing after upgrading.** Window placement, label priority, line/point
+  buffering, Stage 2B labels and the crop contrast mode changed. Rasters recorded by an older
+  `PREPROCESS_VERSION` are regenerated, but delete the old `dataset/patches`, `patch_masks`,
+  `building_crops` and `yolo_infra` folders first or stale files stay in the training set.
+  Checkpoints trained before the change (Stage 2A in particular: `crop_contrast_mode`) should
+  be retrained.
+- **Overlap priority** when layers cover the same pixel: building > road/bridge/rail > water.
+- **Thresholds are in pixels.** `polygon_min_area_px`, `polygon_simplify_tolerance`,
+  `line_buffer_px` and `point_buffer_px` are multiplied by the raster's pixel size.
+- 12/16-bit and float rasters are converted to 8 bit with ONE per-raster percentile stretch (estimated from a decimated read) that both preprocessing and inference use, so such orthos are no longer nearly black and training patches match inference tiles. 8-bit rasters are used unchanged.
+- An `.ecw` next to a same-named `.tif` (optionally with a `_3857`-style suffix) is skipped.
+- Validation splits hold out whole rasters, spread across the foreground-density ranking, and
+  try to keep every class on both sides (a warning is logged when that is impossible).
 
 ---
 

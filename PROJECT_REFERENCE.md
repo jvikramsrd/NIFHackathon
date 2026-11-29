@@ -1,3 +1,5 @@
+> **Note (outdated):** this document describes an earlier version of the pipeline (e.g. SAHI slicing, ArcFace head, SAM/SWA, 50 cm GSD figures, `models/` and `train/` packages, `utils/hardware.py`). The code and `README.md` are authoritative; configuration keys and file layout have changed.
+
 # GeoIntel Pipeline — Complete Project Reference
 
 > Every component, every knob, every "why." Read this end-to-end to understand
