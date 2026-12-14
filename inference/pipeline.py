@@ -32,22 +32,29 @@ _EDGE_MARGIN_PX = 2.0
 
 
 class GeoIntelPipeline:
-    def __init__(self, stage1_ckpt, stage2a_ckpt, stage2b_ckpt=None):
+    def __init__(self, stage1_ckpt, stage2a_ckpt=None, stage2b_ckpt=None):
         self.device = setup()
 
         # pretrained=False: the checkpoint supplies every weight, so do not
         # download ImageNet weights just to overwrite them.
         log.info("[1] Loading Stage-1 segmentation model ...")
         self.seg = Stage1Module(CFG.STAGE1, pretrained=False).to(self.device)
-        load_checkpoint_strict(self.seg, stage1_ckpt, self.device)
+        load_checkpoint_strict(self.seg, stage1_ckpt, "cpu")  # copied onto the model's device
         self.seg.eval()
         self.seg_tf = get_val_transforms(int(CFG.STAGE1.get("patch_size", 512)))
 
         log.info("[2] Loading Stage-2A rooftop classifier ...")
-        self.clf = RooftopClassifier(CFG.STAGE2A, pretrained=False).to(self.device)
-        load_checkpoint_strict(self.clf, stage2a_ckpt, self.device)
-        self.clf.eval()
+        self.clf = None
         self.clf_tf = get_clf_val_transforms(int(CFG.STAGE2A.get("crop_size", 160)))
+        if stage2a_ckpt and Path(stage2a_ckpt).exists():
+            self.clf = RooftopClassifier(CFG.STAGE2A, pretrained=False).to(self.device)
+            load_checkpoint_strict(self.clf, stage2a_ckpt, "cpu")
+            self.clf.eval()
+        else:
+            log.warning(
+                "Stage-2A weights not found (%s) - rooftop classification will be skipped.",
+                stage2a_ckpt,
+            )
 
         log.info("[3] Loading Stage-2B infrastructure detector ...")
         self.detector = None
@@ -164,7 +171,7 @@ class GeoIntelPipeline:
 
         # Stage 2A: Rooftop Classification
         log.info("[Stage 2A] Rooftop classification ...")
-        if bld_shp.exists():
+        if self.clf is not None and bld_shp.exists():
             roof_preds = self._classify_rooftops(img, str(bld_shp), transform, building_polygons)
             merge_rooftop_labels(str(bld_shp), roof_preds, str(out_dir_p / f"{prefix}_building_rooftop.shp"))
         if self.device.type == "cuda":

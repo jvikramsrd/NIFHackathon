@@ -63,7 +63,9 @@ def load_checkpoint_strict(model: torch.nn.Module, path, device) -> None:
     A silent ``strict=False`` load of an incompatible (old-architecture) checkpoint
     leaves the model randomly initialised and produces garbage predictions.
     """
-    raw = torch.load(str(path), map_location=device, weights_only=False)
+    # weights_only=True: checkpoints may be downloaded (model repo), and a plain state_dict
+    # never needs arbitrary unpickling.
+    raw = torch.load(str(path), map_location=device, weights_only=True)
     state = clean_state_dict(raw)
     missing, unexpected = model.load_state_dict(state, strict=False)
     if missing or unexpected:

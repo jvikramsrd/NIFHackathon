@@ -274,8 +274,8 @@ def val_epoch_cls(model, loader, device, amp_kwargs, num_classes):
 # Stage 1
 # ─────────────────────────────────────────────────────────────────────────────
 
-def train_stage1(resume: bool = False):
-    cfg = CFG.STAGE1
+def train_stage1(resume: bool = False, epochs: int | None = None):
+    cfg = CFG.STAGE1 if epochs is None else {**CFG.STAGE1, "epochs": int(epochs)}
     device = setup(cfg["seed"])
 
     train_ds, val_ds = split_dataset(
@@ -352,8 +352,8 @@ def train_stage1(resume: bool = False):
 # Stage 2A
 # ─────────────────────────────────────────────────────────────────────────────
 
-def train_stage2a(resume: bool = False):
-    cfg = CFG.STAGE2A
+def train_stage2a(resume: bool = False, epochs: int | None = None):
+    cfg = CFG.STAGE2A if epochs is None else {**CFG.STAGE2A, "epochs": int(epochs)}
     device = setup(CFG.STAGE1["seed"])
 
     train_ds, val_ds = split_clf_dataset(
@@ -563,11 +563,15 @@ if __name__ == "__main__":
         "--resume", action="store_true",
         help="continue Stage 1 / 2A from the last completed epoch (needs the *_last.pth state file)",
     )
+    parser.add_argument(
+        "--epochs", type=int, default=None,
+        help="override the configured epoch count for Stage 1 / 2A (e.g. for time-limited free GPUs)",
+    )
     args = parser.parse_args()
 
     if args.stage == "1":
-        train_stage1(resume=args.resume)
+        train_stage1(resume=args.resume, epochs=args.epochs)
     elif args.stage == "2a":
-        train_stage2a(resume=args.resume)
+        train_stage2a(resume=args.resume, epochs=args.epochs)
     elif args.stage == "2b":
         train_stage2b()

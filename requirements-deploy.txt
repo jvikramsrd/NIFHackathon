@@ -1,0 +1,20 @@
+# Inference-only dependencies of the web app (no GUI, no training extras).
+# torch / torchvision are installed separately (CPU wheels in Docker/CI, ZeroGPU's own on Spaces)
+# and gradio through the Space's sdk_version (or `pip install gradio==5.49.1` elsewhere).
+albumentations>=1.4.0
+geopandas>=0.14.4
+huggingface_hub>=0.33
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+pandas>=2.1.0
+pyogrio>=0.7
+pyproj>=3.6.1
+pyyaml>=6.0.1
+rasterio>=1.3.10
+scikit-image>=0.22.0
+scipy>=1.12.0
+segmentation-models-pytorch>=0.3.3
+shapely>=2.0.3
+timm>=0.9.12
+tqdm>=4.66.1
+ultralytics>=8.1.0

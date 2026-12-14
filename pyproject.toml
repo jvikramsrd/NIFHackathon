@@ -61,11 +61,11 @@ geo-intel-gui      = "gui:main"
 geo-intel-pipeline = "run_pipeline:cli_main"
 
 [tool.setuptools]
-py-modules = ["config", "models", "train", "gui", "run_pipeline", "infer_folder", "export_models"]
+py-modules = ["config", "models", "train", "gui", "run_pipeline", "infer_folder", "export_models", "app"]
 
 [tool.setuptools.packages.find]
 where   = ["."]
-include = ["data*", "inference*", "utils*"]
+include = ["data*", "deploy*", "inference*", "utils*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.yaml", "*.yml"]

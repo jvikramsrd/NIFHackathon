@@ -4,6 +4,10 @@
 > Supports NVIDIA CUDA · AMD ROCm · Apple Silicon MPS · CPU.
 
 ---
+
+## Deploy (free)
+
+A web app (`app.py`) turns an uploaded GeoTIFF into building, road and water shapefiles. It runs on a free Hugging Face ZeroGPU Space, in Docker, or locally. It needs trained weights first. See [DEPLOY.md](DEPLOY.md).
 
 ## Pipeline Architecture
 
