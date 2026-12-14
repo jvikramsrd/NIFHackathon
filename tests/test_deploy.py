@@ -141,3 +141,20 @@ def test_landcoverai_conversion_remaps_classes(tmp_path):
     assert written == len(names) >= 1 and names[0] == "M-33-1_000000_000000.png"
     patch_mask = cv2.imread(str(out / "patch_masks" / names[0]), cv2.IMREAD_GRAYSCALE)
     assert set(np.unique(patch_mask)) <= {0, 2}
+
+
+def test_weights_can_be_downloaded_from_a_release_url(tmp_path, monkeypatch):
+    _need("torch")
+    import config as CFG
+    from deploy.weights import REPO_ENV, URL_ENV, resolve_weights
+
+    served = tmp_path / "release"
+    served.mkdir()
+    (served / CFG.STAGE1_CKPT.name).write_bytes(b"weights")
+    for attr in ("STAGE1_CKPT", "STAGE2A_CKPT", "STAGE2B_CKPT"):
+        monkeypatch.setattr(CFG, attr, tmp_path / "local" / getattr(CFG, attr).name)
+    monkeypatch.delenv(REPO_ENV, raising=False)
+    monkeypatch.setenv(URL_ENV, served.as_uri())
+    found = resolve_weights()
+    assert found["stage1"].read_bytes() == b"weights"
+    assert found["stage2a"] is None and found["stage2b"] is None  # not published -> disabled

@@ -40,7 +40,9 @@ If a session ends early, continue with the same command plus `--resume`, keeping
 `--epochs` value (for example `python train.py --stage 1 --epochs 10 --resume`). Keep
 `checkpoints/stage1_mit_b4_last.pth` between sessions.
 
-## 2. Publish the weights (free model repo)
+## 2. Publish the weights (free)
+
+Either attach them to a GitHub release and set `GEOINTEL_WEIGHTS_URL`, or use a model repo:
 
 ```bash
 pip install huggingface_hub
@@ -86,6 +88,7 @@ http://localhost:7860. Without Docker: install PyTorch, then
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEOINTEL_MODEL_REPO` | (none) | Hugging Face model repo to download weights from |
+| `GEOINTEL_WEIGHTS_URL` | (none) | Folder URL to download weights from, e.g. a GitHub release (`.../releases/download/<tag>`) |
 | `GEOINTEL_MAX_MEGAPIXELS` | `25` | Largest accepted upload |
 | `GEOINTEL_GPU_SECONDS` | `90` | ZeroGPU time reserved per request |
 | `HF_TOKEN` | (none) | Needed only for a private model repo (set it as a Space secret) |
@@ -105,3 +108,13 @@ Roof-type and infrastructure detection appear automatically once `stage2a_best.p
 
 `.github/workflows/tests.yml` runs the test suite and builds the Docker image on every push.
 It is free for public repositories.
+
+### Training on Kaggle from the command line
+
+`tools/kaggle/` holds a ready kernel that trains Stage 1 on LandCover.ai:
+
+```bash
+kaggle kernels push -p tools/kaggle --accelerator NvidiaTeslaT4
+kaggle kernels status <user>/geo-intel-train
+kaggle kernels output <user>/geo-intel-train -p ./kaggle-output
+```

@@ -75,8 +75,13 @@ if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = True
     # bf16 is native on Ampere (NVIDIA) and CDNA2+ (AMD MI200+).
     # On older AMD cards PyTorch silently emulates it; fp16 is faster there,
-    # but bf16 is kept as default because it's lossless for this workload.
-    AMP_DTYPE = torch.bfloat16
+    # Pre-Ampere cards (T4, P100 on free Kaggle / Colab) have no native bf16: it is either
+    # emulated (slow) or unsupported there, so use fp16 with a GradScaler on them.
+    try:
+        _cuda_major = torch.cuda.get_device_capability()[0]
+    except Exception:  # e.g. ZeroGPU's CUDA emulation at import time
+        _cuda_major = 8
+    AMP_DTYPE = torch.bfloat16 if _cuda_major >= 8 else torch.float16
 elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
     # Apple Silicon (M1 / M2 / M3 / M4) — Metal Performance Shaders.
     # MPS does not support bfloat16 in all ops; use float16 instead.
