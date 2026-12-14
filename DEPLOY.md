@@ -68,7 +68,7 @@ Limits to know:
 - Visitors spend their own daily ZeroGPU quota (documented as 2 minutes anonymous, 5 minutes
   with a free account). Each request reserves `GEOINTEL_GPU_SECONDS` (default 90) of it.
 - The Space sleeps when unused and its disk is not persistent.
-- Images are limited to `GEOINTEL_MAX_MEGAPIXELS` (default 25).
+- Images over `GEOINTEL_MAX_MEGAPIXELS` (default 25) are downsampled before processing.
 
 ## 3b. Run it yourself (free, on your own machine)
 
@@ -83,13 +83,30 @@ or mount local weights with `-v "$PWD/checkpoints:/app/checkpoints:ro"`. Then op
 http://localhost:7860. Without Docker: install PyTorch, then
 `pip install -r requirements-deploy.txt "gradio==5.49.1"` and `python app.py`.
 
+## Large GeoTIFFs
+
+Orthomosaics are often many gigabytes. Shrink them on your own computer before uploading; the
+tool reads block by block, so it does not need much RAM, and the result stays georeferenced.
+
+```bash
+pip install numpy rasterio
+python tools/compress_geotiff.py village.tif                     # fits the 25 MP limit
+python tools/compress_geotiff.py village.tif --resolution 0.25   # 25 cm per pixel
+python tools/compress_geotiff.py village.tif --split             # keep detail, several files
+```
+
+It writes 8-bit RGB JPEG GeoTIFFs (`--lossless` for DEFLATE). A model trained on LandCover.ai
+works best at about its training resolution, so try `--resolution 0.25` for drone imagery.
+
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEOINTEL_MODEL_REPO` | (none) | Hugging Face model repo to download weights from |
 | `GEOINTEL_WEIGHTS_URL` | (none) | Folder URL to download weights from, e.g. a GitHub release (`.../releases/download/<tag>`) |
-| `GEOINTEL_MAX_MEGAPIXELS` | `25` | Largest accepted upload |
+| `GEOINTEL_MAX_MEGAPIXELS` | `25` | Size the models process; larger uploads are downsampled to it |
+| `GEOINTEL_MAX_INPUT_MEGAPIXELS` | `1000` | Largest image accepted at all |
+| `GEOINTEL_MAX_UPLOAD` | `500mb` | Largest upload |
 | `GEOINTEL_GPU_SECONDS` | `90` | ZeroGPU time reserved per request |
 | `HF_TOKEN` | (none) | Needed only for a private model repo (set it as a Space secret) |
 

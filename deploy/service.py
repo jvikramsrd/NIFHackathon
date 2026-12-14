@@ -26,11 +26,17 @@ class InputError(ValueError):
 
 
 def max_megapixels() -> float:
+    """Largest image the models process; bigger uploads are downsampled to this."""
     return float(os.environ.get("GEOINTEL_MAX_MEGAPIXELS", "25"))
 
 
+def max_input_megapixels() -> float:
+    """Largest image accepted at all (bounds the time spent downsampling)."""
+    return float(os.environ.get("GEOINTEL_MAX_INPUT_MEGAPIXELS", "1000"))
+
+
 def check_upload(path, limit_mp: Optional[float] = None) -> Tuple[int, int]:
-    """Validate an uploaded file; returns ``(width, height)``."""
+    """Validate an uploaded file; returns ``(width, height)``. ``limit_mp`` is the hard cap."""
     import rasterio
 
     p = Path(path)
@@ -46,12 +52,12 @@ def check_upload(path, limit_mp: Optional[float] = None) -> Tuple[int, int]:
         raise InputError("The TIFF file could not be read (it may be damaged).") from exc
     if count < 1:
         raise InputError("The image has no bands.")
-    limit = max_megapixels() if limit_mp is None else limit_mp
+    limit = max_input_megapixels() if limit_mp is None else limit_mp
     megapixels = width * height / 1e6
     if megapixels > limit:
         raise InputError(
             f"Image is {width}x{height} ({megapixels:.1f} MP); this deployment accepts up to "
-            f"{limit:g} MP. Crop or downsample it, or run the pipeline on your own machine."
+            f"{limit:g} MP. Shrink it first with tools/compress_geotiff.py (see DEPLOY.md)."
         )
     return width, height
 
@@ -101,13 +107,32 @@ def overlay(rgb: np.ndarray, mask: np.ndarray, colors) -> np.ndarray:
 
 
 def run_job(run_pipeline: Callable[[str, str], None], upload_path, limit_mp: Optional[float] = None):
-    """Run one upload end to end -> ``(preview image, zip path, markdown summary)``."""
-    check_upload(upload_path, limit_mp)
+    """Run one upload end to end -> ``(preview image, zip path, markdown summary)``.
+
+    Images larger than ``limit_mp`` (default ``max_megapixels()``) are downsampled first,
+    block by block; the georeferencing is kept, so the output vectors stay in place.
+    """
+    width, height = check_upload(upload_path)
+    limit = max_megapixels() if limit_mp is None else limit_mp
     purge_old_jobs()
     work = Path(tempfile.mkdtemp(prefix=JOB_PREFIX))
     stem = safe_stem(upload_path)
     raster = work / f"{stem}.tif"
     shutil.copyfile(upload_path, raster)
+    note = ""
+    if width * height / 1e6 > limit:
+        from utils.compress import compress_geotiff
+
+        reduced = work / "reduced.tif"
+        info = compress_geotiff(raster, reduced, max_megapixels=limit, lossless=True)[0]
+        os.replace(reduced, raster)
+        ground = info["pixel_m"]
+        note = (
+            f"**Downsampled** from {width}x{height} to {info['width']}x{info['height']}"
+            + (f" ({ground[0] * 100:.0f} cm per pixel)" if ground else "")
+            + " to fit this deployment. Small features may be lost; for full detail split the "
+            "image with `tools/compress_geotiff.py --split`.\n\n"
+        )
     results = work / "results"
     run_pipeline(str(raster), str(results))
 
@@ -120,5 +145,5 @@ def run_job(run_pipeline: Callable[[str, str], None], upload_path, limit_mp: Opt
         for i, name in enumerate(CFG.STAGE1["class_names"])
     )
     files = ", ".join(sorted(f.name for f in results.iterdir()))
-    summary = f"| Class | Share of image |\n|---|---|\n{shares}\n\nFiles in the zip: {files}"
+    summary = f"{note}| Class | Share of image |\n|---|---|\n{shares}\n\nFiles in the zip: {files}"
     return preview, archive, summary

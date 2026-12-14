@@ -19,6 +19,7 @@ from deploy.weights import REPO_ENV, resolve_weights
 log = logging.getLogger("geointel.app")
 
 GPU_SECONDS = int(os.environ.get("GEOINTEL_GPU_SECONDS", "90"))  # ZeroGPU time per request
+MAX_UPLOAD = os.environ.get("GEOINTEL_MAX_UPLOAD", "500mb")  # streamed to disk, not held in RAM
 
 
 def load_pipeline():
@@ -71,7 +72,11 @@ def build_ui() -> "gr.Blocks":
     with gr.Blocks(title="Geo-Intel", delete_cache=(3600, 3600)) as demo:
         gr.Markdown(
             "# Geo-Intel\nBuildings, roads and water from aerial or drone orthophotos.\n\n"
-            f"**Status:** {STATUS}\n\nMaximum size: {max_megapixels():g} megapixels. "
+            f"**Status:** {STATUS}\n\nImages over {max_megapixels():g} megapixels are downsampled "
+            f"automatically. Upload limit: {MAX_UPLOAD}. For large orthomosaics, shrink them on your "
+            "computer first (much faster to upload) with "
+            "[compress_geotiff.py](https://github.com/jvikramsrd/NIFHackathon/blob/"
+            "fix/review-fixes-and-consolidation/tools/compress_geotiff.py).\n\n"
             "Results are model predictions and need checking before real use."
         )
         with gr.Row():
@@ -90,4 +95,4 @@ demo = build_ui()
 demo.queue(max_size=8, default_concurrency_limit=1)
 
 if __name__ == "__main__":
-    demo.launch(max_file_size="200mb")
+    demo.launch(max_file_size=MAX_UPLOAD)
