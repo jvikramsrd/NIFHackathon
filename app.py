@@ -49,8 +49,8 @@ def load_pipeline():
 PIPELINE, STATUS = load_pipeline()
 
 
-def _infer(raster: str, out_dir: str) -> None:
-    PIPELINE.run(raster, out_dir)
+def _infer(raster: str, out_dir: str) -> dict:
+    return PIPELINE.run(raster, out_dir)
 
 
 if spaces is not None:
@@ -85,8 +85,8 @@ def build_ui() -> "gr.Blocks":
                 button = gr.Button("Extract features", variant="primary", interactive=PIPELINE is not None)
             with gr.Column():
                 preview = gr.Image(label="Preview (red: buildings, grey: roads, blue: water)")
-                archive = gr.File(label="Download (shapefiles, GeoJSON, mask)")
-                summary = gr.Markdown()
+                summary = gr.Markdown()  # detection counter first, then class shares and files
+                archive = gr.File(label="Download (shapefiles, GeoJSON, mask, counts)")
         button.click(process, inputs=upload, outputs=[preview, archive, summary])
     return demo
 

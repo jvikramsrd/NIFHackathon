@@ -15,6 +15,7 @@ from typing import Callable, Optional, Tuple
 import numpy as np
 
 import config as CFG
+from utils.counter import format_markdown
 from utils.image_utils import bands_to_rgb, to_uint8
 
 TIFF_MAGIC = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")  # classic TIFF and BigTIFF
@@ -106,8 +107,10 @@ def overlay(rgb: np.ndarray, mask: np.ndarray, colors) -> np.ndarray:
     return out.astype(np.uint8)
 
 
-def run_job(run_pipeline: Callable[[str, str], None], upload_path, limit_mp: Optional[float] = None):
+def run_job(run_pipeline: Callable[[str, str], Optional[dict]], upload_path, limit_mp: Optional[float] = None):
     """Run one upload end to end -> ``(preview image, zip path, markdown summary)``.
+
+    ``run_pipeline`` returns the detection summary (shown as the counter), or ``None``.
 
     Images larger than ``limit_mp`` (default ``max_megapixels()``) are downsampled first,
     block by block; the georeferencing is kept, so the output vectors stay in place.
@@ -134,7 +137,7 @@ def run_job(run_pipeline: Callable[[str, str], None], upload_path, limit_mp: Opt
             "image with `tools/compress_geotiff.py --split`.\n\n"
         )
     results = work / "results"
-    run_pipeline(str(raster), str(results))
+    detected = run_pipeline(str(raster), str(results))
 
     rgb, mask = read_preview(raster, results / f"{stem}_segmask.tif")
     preview = overlay(rgb, mask, CFG.STAGE1["class_colors"])
@@ -145,5 +148,6 @@ def run_job(run_pipeline: Callable[[str, str], None], upload_path, limit_mp: Opt
         for i, name in enumerate(CFG.STAGE1["class_names"])
     )
     files = ", ".join(sorted(f.name for f in results.iterdir()))
-    summary = f"{note}| Class | Share of image |\n|---|---|\n{shares}\n\nFiles in the zip: {files}"
+    counter = f"{format_markdown(detected)}\n\n" if detected else ""
+    summary = f"{counter}{note}| Class | Share of image |\n|---|---|\n{shares}\n\nFiles in the zip: {files}"
     return preview, archive, summary

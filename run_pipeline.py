@@ -168,10 +168,10 @@ def evaluate():
     return results
 
 
-def infer(tif_path: str, out_dir: str):
+def infer(tif_path: str, out_dir: str, max_megapixels=None):
     from inference.pipeline import GeoIntelPipeline
     pipe = GeoIntelPipeline(str(CFG.STAGE1_CKPT), str(CFG.STAGE2A_CKPT), str(CFG.STAGE2B_CKPT))
-    pipe.run(tif_path, out_dir)
+    return pipe.run(tif_path, out_dir, max_megapixels=max_megapixels)
 
 
 def cli_main(argv=None):
@@ -183,6 +183,11 @@ def cli_main(argv=None):
     ap.add_argument("--data_root", default="./dataset")
     ap.add_argument("--tif", default=None)
     ap.add_argument("--out", default="./outputs/test")
+    ap.add_argument(
+        "--max_megapixels", type=float, default=None,
+        help="infer: downsample larger images to this size first (much faster on a slow PC, "
+             "but small objects may be missed), e.g. 25",
+    )
     args = ap.parse_args(argv)
 
     if args.mode == "preprocess":
@@ -198,7 +203,7 @@ def cli_main(argv=None):
     elif args.mode == "infer":
         if not args.tif:
             ap.error("--tif is required for --mode infer")
-        infer(args.tif, args.out)
+        infer(args.tif, args.out, args.max_megapixels)
     elif args.mode == "all":
         preprocess(args.data_root)
         train_all()

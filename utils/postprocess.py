@@ -375,10 +375,10 @@ def _remove_small_blobs(binary: np.ndarray, min_area: int) -> np.ndarray:
     if n_labels <= 1:
         return binary
 
-    valid_mask = np.zeros(n_labels, dtype=np.int32)
+    valid_mask = np.zeros(n_labels, dtype=np.uint8)  # uint8: the lookup below is image-sized
     valid_mask[stats[:, cv2.CC_STAT_AREA] >= min_area] = 1
     valid_mask[0] = 0
-    return valid_mask[labels].astype(np.uint8)
+    return valid_mask[labels]
 
 
 # A blob whose bounding box is no larger than this (px) cannot hold two separate buildings.
@@ -448,32 +448,38 @@ def separate_touching_buildings(binary_mask: np.ndarray, prominence_px: float = 
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def mask_to_shapefile(
+def mask_to_shapefile(mask, transform, crs, class_names, out_dir, prefix="output") -> Path:
+    """:func:`mask_to_layers`, returning the output folder."""
+    mask_to_layers(mask, transform, crs, class_names, out_dir, prefix)
+    return Path(out_dir)
+
+
+def mask_to_layers(
     mask: np.ndarray,  # (H, W) uint8 class ids
     transform,  # rasterio Affine transform
     crs,  # rasterio CRS
     class_names: List[str],
     out_dir: str,
     prefix: str = "output",
-):
+) -> Dict[str, "gpd.GeoDataFrame"]:
     """
     Vectorise each class layer from `mask` into a separate GeoPackage layer
-    and a combined output shapefile.
+    and a combined output shapefile. Returns the layers written, by class name.
 
     Requires: rasterio, shapely, geopandas, fiona
     """
     if mask is None or mask.size == 0:
         log.warning("Empty mask provided to mask_to_shapefile")
-        return Path(out_dir)
+        return {}
 
     mask = np.asarray(mask)
     if mask.ndim != 2:
         log.warning(f"Invalid mask dimensions: {mask.shape}")
-        return Path(out_dir)
+        return {}
 
     if not _GEO_AVAILABLE:
         log.warning("geopandas/shapely not available; skipping mask_to_shapefile")
-        return Path(out_dir)
+        return {}
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -487,7 +493,7 @@ def mask_to_shapefile(
         k: float(v) * pixel_len ** 2 for k, v in dict(cfg.get("polygon_min_area_px", {})).items()
     }
 
-    all_gdfs = []
+    layers: Dict[str, gpd.GeoDataFrame] = {}
 
     for class_id, class_name in enumerate(class_names):
         if class_id == 0:
@@ -532,14 +538,14 @@ def mask_to_shapefile(
             gdf.to_file(str(cls_path))
             cls_path_json = out_dir / f"{prefix}_{class_name}.geojson"
             gdf.to_file(str(cls_path_json), driver="GeoJSON")
-            all_gdfs.append(gdf)
+            layers[class_name] = gdf
         except Exception as e:
             log.warning(f"Failed to process class {class_name}: {e}")
             continue
 
-    if all_gdfs:
+    if layers:
         try:
-            combined = pd.concat(all_gdfs, ignore_index=True)
+            combined = pd.concat(list(layers.values()), ignore_index=True)
             combined_gdf = gpd.GeoDataFrame(combined, crs=crs)
             combined_path = out_dir / f"{prefix}_all_features.gpkg"
             combined_gdf.to_file(str(combined_path), driver="GPKG")
@@ -547,7 +553,13 @@ def mask_to_shapefile(
         except Exception as e:
             log.warning(f"Failed to save combined shapefile: {e}")
 
-    return out_dir
+    return layers
+
+
+def remove_layer(out_dir, stem: str) -> None:
+    """Delete one vector layer left by an earlier run into the same folder (exact names only)."""
+    for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg", ".geojson", ".gpkg"):
+        (Path(out_dir) / f"{stem}{ext}").unlink(missing_ok=True)
 
 
 def clean_vector_geometries(
@@ -644,34 +656,25 @@ def detections_to_shapefile(
         cx_px = (x1 + x2) / 2.0
         cy_px = (y1 + y2) / 2.0
 
-        # Pixel → geo coords via affine transform
-        geo_cx = transform.c + cx_px * transform.a
-        geo_cy = transform.f + cy_px * transform.e
+        # Pixel → geo coords via the full affine transform (also right for rotated rasters)
+        geo_cx, geo_cy = transform * (cx_px, cy_px)
 
         obb = det.get("obb_xywhr")  # [cx, cy, w, h, angle_rad] in pixel space
         if obb is not None and len(obb) == 5:
             px_cx, px_cy, pw, ph, angle_rad = obb
-            # Build axis-aligned box in pixel space, then rotate
-            half_w = pw / 2.0
-            half_h = ph / 2.0
-            # Convert pixel extents to geo units (assumes uniform pixel size)
-            geo_half_w = half_w * abs(transform.a)
-            geo_half_h = half_h * abs(transform.e)
-            rect = shapely_box(
-                geo_cx - geo_half_w, geo_cy - geo_half_h,
-                geo_cx + geo_half_w, geo_cy + geo_half_h,
-            )
-            # Rotate around centroid; YOLO angle is clockwise in image space
-            angle_deg = math.degrees(angle_rad)
-            geom = rotate(rect, -angle_deg, origin=(geo_cx, geo_cy), use_radians=False)
+            # Corners in pixel space (the YOLO angle is clockwise in the image), then to geo.
+            ux, uy = math.cos(angle_rad) * pw / 2.0, math.sin(angle_rad) * pw / 2.0
+            vx, vy = -math.sin(angle_rad) * ph / 2.0, math.cos(angle_rad) * ph / 2.0
+            geom = Polygon([
+                transform * (px_cx + a * ux + b * vx, px_cy + a * uy + b * vy)
+                for a, b in ((1, -1), (1, 1), (-1, 1), (-1, -1))
+            ])
         elif obb is not None and len(obb) == 8:
             # OBB-8 format: [x1, y1, x2, y2, x3, y3, x4, y4] in pixel coords
             corners_px = [(obb[i], obb[i+1]) for i in range(0, 8, 2)]
             corners_geo = []
             for px, py in corners_px:
-                gx = transform.c + px * transform.a
-                gy = transform.f + py * transform.e
-                corners_geo.append((gx, gy))
+                corners_geo.append(transform * (px, py))
             geom = Polygon(corners_geo)
         else:
             geom = Point(geo_cx, geo_cy)

@@ -74,7 +74,7 @@ matplotlib>=3.8.0
 lxml
 
 # ── Hardware / System ─────────────────────────────────────────────────────────
-psutil>=5.9.0        # P-core affinity pinning for i9-13900K DataLoader workers
+psutil>=5.9.0        # free-RAM check (inference); P-core affinity pinning for DataLoader workers
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 tensorboard>=2.16.0

@@ -234,6 +234,9 @@ python run_pipeline.py --mode infer \
 # Batch inference on a folder (all .tif / .tiff / .ecw files)
 python infer_folder.py --test_folder "path/to/folder" --out_folder ./outputs/batch
 
+# Slow PC or huge image: shrink to 25 megapixels first (faster, small objects may be missed)
+python run_pipeline.py --mode infer --tif village.tif --out ./outputs/village --max_megapixels 25
+
 # End-to-end
 python run_pipeline.py --mode all --data_root ./dataset
 ```
@@ -242,6 +245,32 @@ On Windows, replace `python run_pipeline.py` with `run.bat`:
 ```
 run.bat --mode infer --tif "path\to\village.ecw" --out .\outputs\village
 ```
+
+### Detection counter
+
+Every inference run reports how many objects were found and what they are: buildings (split by
+roof type), road segments, water bodies, transformers, overhead tanks and wells, with ground area
+and mean detector confidence. It appears in the log, in the web app, and as a running total in the
+desktop GUI (`infer` mode), and is saved next to the results:
+
+- `<image>_counts.csv` / `<image>_counts.json` for each image
+- `batch_counts.csv` / `batch_counts.json` with the totals of a folder run
+
+A road count is the number of *connected stretches* of road. A stage without trained weights is
+listed as "not checked", never as 0.
+
+### Running on a low-end PC
+
+These adapt automatically and need no settings:
+
+- Batch sizes follow the free GPU memory (halved again on an out-of-memory error); on a CPU,
+  segmentation and detection process one tile at a time.
+- Images are read strip by strip; one that would fill the RAM is kept in a temporary file in the
+  output folder (needs free disk space of 3 bytes per pixel).
+- Empty (black or white) tiles are skipped.
+
+The production models are large, so a CPU still needs around a second or more per 512 px tile.
+Use `--max_megapixels` (or **Detail: Fast** in the GUI) for large images.
 
 > ECW files are auto-converted to GeoTIFF at runtime (requires OSGeo4W or QGIS — see ECW support above).
 
@@ -313,6 +342,8 @@ NIFHackathon/
 │
 ├── utils/
 │   ├── core.py                    # Logger, seeding/device setup, atomic + strict checkpoint IO
+│   ├── counter.py                 # Detection counter: counts, areas, CSV/JSON/log output
+│   ├── resources.py               # Batch sizes and buffers fitted to the machine
 │   ├── image_utils.py             # Shared to_uint8() image normalisation
 │   ├── inference.py               # Shared sliding-window inference with Gaussian weight map
 │   ├── metrics.py                 # mIoU (absent classes excluded), Dice, per-class IoU

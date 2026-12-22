@@ -1,7 +1,7 @@
 # Deploying Geo-Intel for free
 
-The web app (`app.py`) takes a GeoTIFF and returns a preview plus a zip of shapefiles, GeoJSON
-and the class mask.
+The web app (`app.py`) takes a GeoTIFF and returns a preview, a count of everything it detected by
+type, and a zip of shapefiles, GeoJSON, the class mask and the counts (CSV / JSON).
 
 **You need trained weights before it can predict anything.** The repository contains none, and
 the app refuses to run with random weights: it starts and shows "No trained segmentation model".

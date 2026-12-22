@@ -40,6 +40,8 @@ matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
+from utils.counter import label as count_label, parse_line as parse_count_line
+
 ROOT = Path(__file__).parent
 
 
@@ -1178,6 +1180,30 @@ class PipelineTab(QWidget):
         out_row.addWidget(out_btn)
         iv.addLayout(out_row)
 
+        speed_row = QHBoxLayout()
+        lbl5 = QLabel("Detail")
+        lbl5.setFixedWidth(72)
+        self.detail_combo = QComboBox()
+        self.detail_combo.addItem("Full detail", None)
+        self.detail_combo.addItem("Fast: shrink images over 25 MP (slow PCs)", "25")
+        self.detail_combo.setToolTip("Fast is much quicker on large images, but small objects may be missed.")
+        speed_row.addWidget(lbl5)
+        speed_row.addWidget(self.detail_combo)
+        speed_row.addStretch()
+        iv.addLayout(speed_row)
+
+        # Running total over every image of the run
+        self._counts: dict[str, int] = {}
+        self._n_images = 0
+        self._count_total = QLabel()
+        self._count_total.setFont(mono_font(12))
+        self._count_detail = QLabel()
+        self._count_detail.setWordWrap(True)
+        iv.addWidget(self._count_total)
+        iv.addWidget(self._count_detail)
+        self._style_counter()
+        self._show_counts()
+
         layout.addWidget(self._infer_widget)
         self._infer_widget.hide()
 
@@ -1279,6 +1305,34 @@ class PipelineTab(QWidget):
         self._eta_lbl.setStyleSheet(f"color:{PAL['fg_tertiary']}; font-size:12px; font-weight:500;")
         for v_lbl in self._metric_labels.values():
             v_lbl.setStyleSheet(f"color:{PAL['accent']}; min-width:68px; font-size:15px; font-weight:700;")
+        self._style_counter()
+
+    # ── Detection counter ─────────────────────────────────────────────────────
+
+    def _style_counter(self):
+        self._count_total.setStyleSheet(f"color:{PAL['accent']}; font-size:18px; font-weight:700;")
+        self._count_detail.setStyleSheet(f"color:{PAL['fg_secondary']}; font-size:13px;")
+
+    def _add_counts(self, found: dict[str, int]):
+        self._n_images += 1
+        for name, n in found.items():
+            self._counts[name] = self._counts.get(name, 0) + n
+        self._show_counts()
+
+    def _show_counts(self):
+        # "roof:" entries break the buildings down; they are not additional objects.
+        objects = {k: n for k, n in self._counts.items() if not k.startswith("roof:")}
+        roofs = {k[5:]: n for k, n in self._counts.items() if k.startswith("roof:")}
+        if not self._n_images:
+            self._count_total.setText("Detected: —")
+            self._count_detail.setText("Counts appear here as each image finishes.")
+            return
+        images = f"{self._n_images} image{'' if self._n_images == 1 else 's'}"
+        self._count_total.setText(f"Detected: {sum(objects.values()):,} objects in {images}")
+        text = "   ·   ".join(f"{count_label(k)}: {n:,}" for k, n in objects.items())
+        if roofs:
+            text += "\nRoof types   " + "   ·   ".join(f"{k}: {n:,}" for k, n in roofs.items())
+        self._count_detail.setText(text)
 
     # ── Mode switching ────────────────────────────────────────────────────────
 
@@ -1327,6 +1381,8 @@ class PipelineTab(QWidget):
         self._reset_metrics()
         self._current_epoch = 0
         self._total_epochs = 0
+        self._counts, self._n_images = {}, 0
+        self._show_counts()
         self.run_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self._set_pill("running", PAL["running"])
@@ -1355,6 +1411,8 @@ class PipelineTab(QWidget):
                 "--test_folder", folder,
                 "--out_folder", self.out_label.text(),
             ]
+            if self.detail_combo.currentData():
+                args += ["--max_megapixels", self.detail_combo.currentData()]
         else:
             args = [str(ROOT / "run_pipeline.py"), "--mode", mode,
                     "--data_root", self.data_label.text()]
@@ -1446,6 +1504,9 @@ class PipelineTab(QWidget):
 
             self._append_log(line)
             self._update_metrics(line)
+            found = parse_count_line(line)
+            if found is not None:
+                self._add_counts(found)
 
             # Advance stage strip based on content
             if re.search(r"\b(?:stage.?2a|classifier|convnext|arcface|rooftop)\b", line, re.I):
@@ -1626,7 +1687,8 @@ class MapViewerTab(QWidget):
             import rasterio
             with rasterio.open(path) as src:
                 n_bands = min(src.count, 3)
-                data = src.read(list(range(1, n_bands + 1)))  # (bands, H, W)
+                # Read at screen size: a full orthophoto can need more RAM than the PC has.
+                data = src.read(list(range(1, n_bands + 1)), out_shape=(n_bands, *_view_shape(src)))
             rgb = np.transpose(data, (1, 2, 0))               # (H, W, bands)
             if rgb.dtype != np.uint8:
                 rgb = _to_uint8(rgb)
@@ -1647,11 +1709,14 @@ class MapViewerTab(QWidget):
         if not path:
             return
         try:
-            mask = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-            if mask is None:
+            if path.lower().endswith((".tif", ".tiff")):
                 import rasterio
                 with rasterio.open(path) as src:
-                    mask = src.read(1)
+                    mask = src.read(1, out_shape=_view_shape(src))  # nearest: class ids stay exact
+            else:
+                mask = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if mask is None:
+                raise ValueError("not a readable image")
             self._mask = mask
             self._update_display()
         except Exception as exc:
@@ -2127,6 +2192,12 @@ class RequirementsTab(QWidget):
 # ─────────────────────────────────────────────────────────────────────────────
 # Image utilities
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _view_shape(src, max_side: int = 2560) -> tuple[int, int]:
+    """(height, width) to read a raster at for display."""
+    scale = max(1.0, max(src.width, src.height) / max_side)
+    return max(1, int(src.height / scale)), max(1, int(src.width / scale))
+
 
 def _fit(img: np.ndarray, max_px: int) -> np.ndarray:
     h, w = img.shape[:2]

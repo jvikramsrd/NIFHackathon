@@ -65,7 +65,11 @@ def load_checkpoint_strict(model: torch.nn.Module, path, device) -> None:
     """
     # weights_only=True: checkpoints may be downloaded (model repo), and a plain state_dict
     # never needs arbitrary unpickling.
-    raw = torch.load(str(path), map_location=device, weights_only=True)
+    try:
+        # mmap: tensors are read from disk as they are copied, not loaded a second time into RAM.
+        raw = torch.load(str(path), map_location=device, weights_only=True, mmap=True)
+    except (RuntimeError, ValueError):  # legacy (non-zip) checkpoints cannot be memory-mapped
+        raw = torch.load(str(path), map_location=device, weights_only=True)
     state = clean_state_dict(raw)
     missing, unexpected = model.load_state_dict(state, strict=False)
     if missing or unexpected:

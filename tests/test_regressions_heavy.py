@@ -547,3 +547,29 @@ def test_training_windows_use_the_same_per_raster_stretch_as_inference(tmp_path)
         dst.write(np.full((3, 64, 64), 7, np.uint8))
     with rasterio.open(u8_path) as src:
         assert raster_stretch_params(src) is None      # 8-bit rasters are used as they are
+
+
+# ── CPU inference precision ──────────────────────────────────────────────────
+
+def test_cpu_inference_runs_in_float32_by_default():
+    """bfloat16 is emulated on most CPUs: one 512 px tile took 210 s instead of 0.8 s."""
+    _need("cv2", "torch", "tqdm")
+    import torch
+    from utils.inference import sliding_window_segment
+
+    seen = []
+
+    class Spy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 4, 1)
+
+        def forward(self, x):
+            out = self.conv(x)
+            seen.append(out.dtype)
+            return out
+
+    image = np.zeros((64, 64, 3), np.uint8)
+    for kwargs in ({}, {"amp_dtype": torch.float32}):
+        sliding_window_segment(Spy(), image, 64, 0, 4, device=torch.device("cpu"), **kwargs)
+    assert seen == [torch.float32, torch.float32]
