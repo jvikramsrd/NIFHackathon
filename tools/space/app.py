@@ -12,9 +12,10 @@ try:  # ZeroGPU: must be imported before anything initialises CUDA
 except ImportError:
     pass
 
-COMMIT = "87402ace95602ba4ce5ceaab30790c7227426ce2"
+COMMIT = "46215c9cb44d9ae806cff56925ded735d2c2be11"
 SOURCE = Path(__file__).resolve().parent / f"NIFHackathon-{COMMIT}"
 
+# Models load at startup: restart the Space after publishing new weights.
 os.environ.setdefault(
     "GEOINTEL_WEIGHTS_URL", "https://github.com/jvikramsrd/NIFHackathon/releases/download/weights-v1"
 )
