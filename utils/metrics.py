@@ -50,23 +50,34 @@ class SegmentationMetrics:
         fp = cm.sum(0) - tp
         fn = cm.sum(1) - tp
 
-        iou = tp / np.maximum(tp + fp + fn, 1e-6)
-        f1 = 2 * tp / np.maximum(2 * tp + fp + fn, 1e-6)
+        union = tp + fp + fn
+        # A class that occurs in neither the targets nor the predictions has an UNDEFINED
+        # IoU/F1 (NaN) and is excluded from the means; scoring it 0 would cap mIoU for a
+        # perfect model whenever a rare class happens to be missing from the evaluated subset.
+        # A class that is predicted but absent from the targets (union > 0, tp = 0) still
+        # scores 0, so false positives are penalised.
+        present = union > 0
+        iou = np.where(present, tp / np.maximum(union, 1e-6), np.nan)
+        f1 = np.where(present, 2 * tp / np.maximum(2 * tp + fp + fn, 1e-6), np.nan)
 
         pix_acc = tp.sum() / np.maximum(cm.sum(), 1e-6)
 
-        # Exclude background (class 0) from mean reductions. Guard against the
-        # num_classes == 1 case where iou[1:] is empty — np.mean of an empty
-        # slice raises a RuntimeWarning and returns NaN.
+        # Exclude background (class 0) from mean reductions (num_classes == 1: use it).
         fg_iou = iou[1:] if iou.shape[0] > 1 else iou
         fg_f1 = f1[1:] if f1.shape[0] > 1 else f1
         fg_cm_rows = cm[1:] if cm.shape[0] > 1 else cm
 
+        def _mean_defined(a: np.ndarray) -> float:
+            a = a[~np.isnan(a)]
+            return float(a.mean()) if a.size else 0.0
+
         return {
             "class_iou": iou.tolist(),
             "class_f1": f1.tolist(),
-            "mean_iou": float(fg_iou.mean()) if fg_iou.size else 0.0,
-            "mean_f1": float(fg_f1.mean()) if fg_f1.size else 0.0,
+            "class_present": present.tolist(),
+            "n_pixels": int(cm.sum()),
+            "mean_iou": _mean_defined(fg_iou),
+            "mean_f1": _mean_defined(fg_f1),
             "pixel_acc": float(pix_acc),
             "fg_pixel_acc": float(tp[1:].sum() / np.maximum(fg_cm_rows.sum(), 1e-6))
                 if iou.shape[0] > 1 else float(pix_acc),
@@ -76,9 +87,10 @@ class SegmentationMetrics:
         r = self.compute()
         lines = ["─" * 50, f"{'Class':<14} {'IoU':>8} {'F1':>8}", "─" * 50]
         for i, name in enumerate(self.class_names):
-            lines.append(
-                f"{name:<14} {r['class_iou'][i]:>8.3f} {r['class_f1'][i]:>8.3f}"
-            )
+            iou_i, f1_i = r["class_iou"][i], r["class_f1"][i]
+            iou_s = f"{iou_i:>8.3f}" if iou_i == iou_i else f"{'n/a':>8}"
+            f1_s = f"{f1_i:>8.3f}" if f1_i == f1_i else f"{'n/a':>8}"
+            lines.append(f"{name:<14} {iou_s} {f1_s}")
         lines += [
             "─" * 50,
             f"{'mIoU (fg)':.<14} {r['mean_iou']:>8.3f}",

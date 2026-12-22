@@ -167,22 +167,38 @@ def apply_dense_crf(
     overlap = 128
     stride = tile_size - overlap
 
-    # Use the shared cosine window utility for consistent blending
-    from utils.window import cosine_window
+    from tqdm import tqdm
+    from utils.tiling import tile_starts
+    from utils.window import cosine_window_1d
 
-    window = cosine_window(tile_size, overlap, power=2)
+    base_w = cosine_window_1d(tile_size, overlap, power=2)
+    rows = tile_starts(H, tile_size, stride)  # tiles lie inside the raster, last one flush
+    cols = tile_starts(W, tile_size, stride)
+    n_tiles = len(rows) * len(cols)
 
-    tasks = []
-    for r in range(0, H, stride):
-        for c in range(0, W, stride):
-            r2 = min(r + tile_size, H)
-            c2 = min(c + tile_size, W)
-            img_tile = image_rgb[r:r2, c:c2].copy()
-            prob_tile = prob_map[:, r:r2, c:c2].copy()
-            tasks.append(
-                (
-                    img_tile,
-                    prob_tile,
+    def _axis_weights(start: int, size: int, total: int) -> np.ndarray:
+        """Blend weights along one axis. A tile edge that coincides with the raster border has
+        no neighbour to blend with, so it must not taper (a tapered border pixel would get a
+        weight of ~1e-8 and be crushed by the normalisation floor)."""
+        if size < tile_size:  # the tile spans this whole axis
+            return np.ones(size, dtype=np.float32)
+        w = base_w.copy()
+        if start == 0:
+            w[:overlap] = 1.0
+        if start + size >= total:
+            w[-overlap:] = 1.0
+        return w
+
+    def _iter_tasks():
+        # Lazily created: materialising every tile up front would copy the whole image AND
+        # the whole probability volume a second time.
+        for r in rows:
+            for c in cols:
+                r2 = min(r + tile_size, H)
+                c2 = min(c + tile_size, W)
+                yield (
+                    image_rgb[r:r2, c:c2].copy(),
+                    prob_map[:, r:r2, c:c2].copy(),
                     n_iter,
                     pos_xy_std,
                     pos_w,
@@ -192,51 +208,56 @@ def apply_dense_crf(
                     r,
                     c,
                 )
-            )
 
-    log.debug("[DEBUG CRF] Created %d tasks. Starting loop...", len(tasks))
     refined_map = np.zeros_like(prob_map)
     weight_map = np.zeros((H, W), dtype=np.float32)
 
     def _accumulate(res, r, c, th, tw):
-        r2 = r + th
-        c2 = c + tw
-        wind_slice = window[:th, :tw]
-        refined_map[:, r:r2, c:c2] += res * wind_slice
-        weight_map[r:r2, c:c2] += wind_slice
+        win = np.outer(_axis_weights(r, th, H), _axis_weights(c, tw, W))
+        refined_map[:, r:r + th, c:c + tw] += res * win
+        weight_map[r:r + th, c:c + tw] += win
+
+    def _run_serial():
+        for t in tqdm(_iter_tasks(), total=n_tiles, desc="  CRF tiles"):
+            _accumulate(*_process_crf_tile(t))
 
     max_workers_cfg = int(getattr(_CFG, "CRF_WORKERS", 0) or 0) if _CFG is not None else 0
-    max_workers = min(max_workers_cfg or (os.cpu_count() or 1), len(tasks), 8)
-    if max_workers <= 1 or len(tasks) <= 1:
-        for i, t in enumerate(tqdm(tasks, desc="  CRF tiles")):
-            log.debug(
-                "  [DEBUG CRF] Processing task %d/%d (r=%s, c=%s)",
-                i + 1,
-                len(tasks),
-                t[-2],
-                t[-1],
-            )
-            res, r, c, th, tw = _process_crf_tile(t)
-            _accumulate(res, r, c, th, tw)
+    max_workers = min(max_workers_cfg or (os.cpu_count() or 1), n_tiles, 8)
+    if max_workers <= 1 or n_tiles <= 1:
+        _run_serial()
     else:
-        log.debug("[DEBUG CRF] Launching %d workers for %d tiles", max_workers, len(tasks))
+        from concurrent.futures import FIRST_COMPLETED, wait
+
         try:
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                futures = {executor.submit(_process_crf_tile, t): t for t in tasks}
-                for future in tqdm(
-                    as_completed(futures), total=len(tasks), desc="  CRF tiles"
-                ):
-                    res, r, c, th, tw = future.result()
-                    _accumulate(res, r, c, th, tw)
+            with ProcessPoolExecutor(max_workers=max_workers) as executor, tqdm(
+                total=n_tiles, desc="  CRF tiles"
+            ) as pbar:
+                tasks = _iter_tasks()
+                pending = set()
+
+                def _top_up():
+                    # Bounded look-ahead keeps at most ~2 tiles per worker in memory.
+                    while len(pending) < 2 * max_workers:
+                        t = next(tasks, None)
+                        if t is None:
+                            return
+                        pending.add(executor.submit(_process_crf_tile, t))
+
+                _top_up()
+                while pending:
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        pending.discard(fut)
+                        _accumulate(*fut.result())
+                        pbar.update(1)
+                    _top_up()
         except Exception as exc:
             log.warning("Parallel CRF failed (%s); falling back to serial", exc)
-            for t in tqdm(tasks, desc="  CRF tiles (serial)"):
-                res, r, c, th, tw = _process_crf_tile(t)
-                _accumulate(res, r, c, th, tw)
+            refined_map[:] = 0.0  # discard the partial parallel result: no double counting
+            weight_map[:] = 0.0
+            _run_serial()
 
-    log.debug("[DEBUG CRF] All tasks finished. Averaging map...")
     refined_map /= np.maximum(weight_map, 1e-6)
-    log.debug("[DEBUG CRF] Exiting apply_dense_crf")
     return refined_map
 
 
@@ -287,14 +308,31 @@ def clean_segmentation_mask(
     except Exception:
         kernel_water = None
 
+    # Overlap priority (higher wins): building > road > water > background. Classes are
+    # cleaned in that order and a class may only paint pixels of LOWER priority, so the
+    # closing of a road or lake can never overwrite an already-cleaned building.
+    rank_lut = np.zeros(256, dtype=np.uint8)
+    rank_lut[3], rank_lut[2], rank_lut[1] = 1, 2, 3
+
+    def _paint(region: np.ndarray, cls: int) -> None:
+        free = rank_lut[cleaned] < rank_lut[cls]
+        cleaned[(region == 1) & free] = cls
+
+    def _drop(original_cls: int, region: np.ndarray) -> None:
+        # Original pixels of this class that did not survive cleaning become background
+        # (unless a higher-priority class has already claimed them).
+        cleaned[(mask == original_cls) & (region == 0) & (cleaned == original_cls)] = 0
+
     # --- Buildings (class 1) ---
     bld = (mask == 1).astype(np.uint8)
     if kernel_close is not None:
         bld = cv2.morphologyEx(bld, cv2.MORPH_CLOSE, kernel_close)
     bld = _remove_small_blobs(bld, min_bld)
-    bld = separate_touching_buildings(bld)
-    cleaned[bld == 1] = 1
-    cleaned[(mask == 1) & (bld == 0)] = 0
+    bld = separate_touching_buildings(
+        bld, prominence_px=float(class_config.get("building_seed_prominence_px", 1.5))
+    )
+    _drop(1, bld)
+    _paint(bld, 1)
 
     # --- Roads (class 2) ---
     road = (mask == 2).astype(np.uint8)
@@ -303,16 +341,16 @@ def clean_segmentation_mask(
     if kernel_road_open is not None:
         road = cv2.morphologyEx(road, cv2.MORPH_OPEN, kernel_road_open)
     road = _remove_small_blobs(road, min_bld // 2)
-    cleaned[road == 1] = 2
-    cleaned[(mask == 2) & (road == 0)] = 0
+    _drop(2, road)
+    _paint(road, 2)
 
     # --- Waterbodies (class 3) ---
     water = (mask == 3).astype(np.uint8)
     if kernel_water is not None:
         water = cv2.morphologyEx(water, cv2.MORPH_CLOSE, kernel_water)
     water = _remove_small_blobs(water, min_bld * 2)
-    cleaned[water == 1] = 3
-    cleaned[(mask == 3) & (water == 0)] = 0
+    _drop(3, water)
+    _paint(water, 3)
 
     return cleaned.astype(np.uint8)
 
@@ -337,52 +375,72 @@ def _remove_small_blobs(binary: np.ndarray, min_area: int) -> np.ndarray:
     if n_labels <= 1:
         return binary
 
-    valid_mask = np.zeros(n_labels, dtype=np.int32)
+    valid_mask = np.zeros(n_labels, dtype=np.uint8)  # uint8: the lookup below is image-sized
     valid_mask[stats[:, cv2.CC_STAT_AREA] >= min_area] = 1
     valid_mask[0] = 0
-    return valid_mask[labels].astype(np.uint8)
+    return valid_mask[labels]
 
 
-def separate_touching_buildings(binary_mask: np.ndarray) -> np.ndarray:
+# A blob whose bounding box is no larger than this (px) cannot hold two separate buildings.
+_MIN_SPLIT_EXTENT_PX = 10
+
+
+def _split_one_component(sub: np.ndarray, prominence_px: float, ndi, h_maxima, watershed) -> np.ndarray:
+    """Marker-controlled watershed split of ONE connected blob (bool array of its bbox).
+
+    Markers are the *h-maxima* of the distance transform: one marker per peak that rises at
+    least ``prominence_px`` above the saddle connecting it to a higher peak. The ridge of a
+    rectangle, L or T is (nearly) flat, so it yields a single marker and the building stays
+    whole, whereas two buildings joined by a narrow neck have clearly separate peaks.
     """
-    Use marker-controlled watershed to separate touching building instances.
+    if max(sub.shape) <= _MIN_SPLIT_EXTENT_PX:
+        return sub
+    padded = np.pad(sub, 1, mode="constant", constant_values=False)  # border counts as background
+    dist = ndi.distance_transform_edt(padded)
+    peaks = h_maxima(dist, prominence_px).astype(bool) & padded
+    markers, n_markers = ndi.label(peaks, structure=np.ones((3, 3), dtype=int))
+    if n_markers <= 1:
+        return sub  # a single building: nothing to separate
+    # watershed_line=True leaves a 1-px background line between adjacent basins so the
+    # polygon vectoriser traces separate footprints.
+    labels = watershed(-dist, markers.astype(np.int32), mask=padded, watershed_line=True)
+    out = (labels > 0)[1:-1, 1:-1]
+    return out if out.any() else sub  # never delete a component
 
-    Steps:
-      1. Distance transform of the binary mask.
-      2. Find local maxima of the distance map as instance seeds.
-      3. Run watershed with the seeds as markers.
 
-    Returns a binary mask where touching buildings are separated by a 1-px gap.
-    Falls back to the input mask gracefully if scipy/skimage are unavailable.
+def separate_touching_buildings(binary_mask: np.ndarray, prominence_px: float = 1.5) -> np.ndarray:
+    """
+    Separate touching building instances with a marker-controlled watershed.
+
+    Each connected blob is processed independently (small memory footprint; the result does
+    not depend on the raster size). A blob with a single distance-transform peak is left
+    untouched, so no building is ever removed or cut into pieces; touching buildings end up
+    separated by a 1-px gap.
+
+    Returns the input unchanged if scipy/skimage are unavailable.
     """
     try:
         from scipy import ndimage as ndi
-        from skimage.feature import peak_local_max
+        from skimage.morphology import h_maxima
         from skimage.segmentation import watershed
     except ImportError:
         log.warning("scipy/skimage not found; skipping watershed separation. "
                     "Install: pip install scipy scikit-image")
         return binary_mask
 
-    if binary_mask.sum() == 0:
+    mask_b = np.asarray(binary_mask).astype(bool)
+    if not mask_b.any():
         return binary_mask
 
-    dist = ndi.distance_transform_edt(binary_mask)
-    # Minimum distance between seeds = 10px (avoids over-segmentation)
-    min_dist = max(10, int(binary_mask.shape[0] * 0.01))
-    coords = peak_local_max(dist, min_distance=min_dist, labels=binary_mask)
-    if len(coords) == 0:
-        return binary_mask
-
-    markers = np.zeros_like(binary_mask, dtype=np.int32)
-    markers[tuple(coords.T)] = np.arange(1, len(coords) + 1)
-    markers = ndi.label(markers)[0]
-    # watershed_line=True leaves a 1-pixel background line between adjacent basins
-    # (touching buildings), giving the polygon vectoriser clean boundaries to trace.
-    # Without it the basins fill the exact same footprint as the input, leaving
-    # buildings merged in the vector output.
-    labels = watershed(-dist, markers, mask=binary_mask, watershed_line=True)
-    return (labels > 0).astype(np.uint8)
+    comp, _ = ndi.label(mask_b)
+    out = np.zeros(mask_b.shape, dtype=np.uint8)
+    for i, sl in enumerate(ndi.find_objects(comp), start=1):
+        if sl is None:
+            continue
+        sub = comp[sl] == i
+        res = _split_one_component(sub, float(prominence_px), ndi, h_maxima, watershed)
+        out[sl][res] = 1
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -390,40 +448,52 @@ def separate_touching_buildings(binary_mask: np.ndarray) -> np.ndarray:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def mask_to_shapefile(
+def mask_to_shapefile(mask, transform, crs, class_names, out_dir, prefix="output") -> Path:
+    """:func:`mask_to_layers`, returning the output folder."""
+    mask_to_layers(mask, transform, crs, class_names, out_dir, prefix)
+    return Path(out_dir)
+
+
+def mask_to_layers(
     mask: np.ndarray,  # (H, W) uint8 class ids
     transform,  # rasterio Affine transform
     crs,  # rasterio CRS
     class_names: List[str],
     out_dir: str,
     prefix: str = "output",
-):
+) -> Dict[str, "gpd.GeoDataFrame"]:
     """
     Vectorise each class layer from `mask` into a separate GeoPackage layer
-    and a combined output shapefile.
+    and a combined output shapefile. Returns the layers written, by class name.
 
     Requires: rasterio, shapely, geopandas, fiona
     """
     if mask is None or mask.size == 0:
         log.warning("Empty mask provided to mask_to_shapefile")
-        return Path(out_dir)
+        return {}
 
     mask = np.asarray(mask)
     if mask.ndim != 2:
         log.warning(f"Invalid mask dimensions: {mask.shape}")
-        return Path(out_dir)
+        return {}
 
     if not _GEO_AVAILABLE:
         log.warning("geopandas/shapely not available; skipping mask_to_shapefile")
-        return Path(out_dir)
+        return {}
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = dict(_CFG.STAGE1) if _CFG is not None else {}
-    simplify_tol = float(cfg.get("polygon_simplify_tolerance", 0.5))
-    min_area_by_class = cfg.get("polygon_min_area_px", {})
+    # Config values are in PIXELS; the polygons below are in CRS units (metres, degrees, ...).
+    # Convert with the pixel size so the thresholds mean the same at any GSD / in any CRS.
+    det = abs(transform.a * transform.e - transform.b * transform.d)
+    pixel_len = math.sqrt(det) if det > 0 else 1.0
+    simplify_tol = float(cfg.get("polygon_simplify_tolerance", 0.5)) * pixel_len
+    min_area_by_class = {
+        k: float(v) * pixel_len ** 2 for k, v in dict(cfg.get("polygon_min_area_px", {})).items()
+    }
 
-    all_gdfs = []
+    layers: Dict[str, gpd.GeoDataFrame] = {}
 
     for class_id, class_name in enumerate(class_names):
         if class_id == 0:
@@ -453,7 +523,7 @@ def mask_to_shapefile(
                     "class_name": [class_name] * len(geoms_list),
                 },
                 geometry=geoms_list,
-                crs=crs or "EPSG:3857",
+                crs=crs,
             )
             gdf = clean_vector_geometries(
                 gdf,
@@ -468,22 +538,28 @@ def mask_to_shapefile(
             gdf.to_file(str(cls_path))
             cls_path_json = out_dir / f"{prefix}_{class_name}.geojson"
             gdf.to_file(str(cls_path_json), driver="GeoJSON")
-            all_gdfs.append(gdf)
+            layers[class_name] = gdf
         except Exception as e:
             log.warning(f"Failed to process class {class_name}: {e}")
             continue
 
-    if all_gdfs:
+    if layers:
         try:
-            combined = pd.concat(all_gdfs, ignore_index=True)
-            combined_gdf = gpd.GeoDataFrame(combined, crs=crs or "EPSG:3857")
+            combined = pd.concat(list(layers.values()), ignore_index=True)
+            combined_gdf = gpd.GeoDataFrame(combined, crs=crs)
             combined_path = out_dir / f"{prefix}_all_features.gpkg"
             combined_gdf.to_file(str(combined_path), driver="GPKG")
             log.info(f"  ✓ Combined vector saved: {combined_path}")
         except Exception as e:
             log.warning(f"Failed to save combined shapefile: {e}")
 
-    return out_dir
+    return layers
+
+
+def remove_layer(out_dir, stem: str) -> None:
+    """Delete one vector layer left by an earlier run into the same folder (exact names only)."""
+    for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg", ".geojson", ".gpkg"):
+        (Path(out_dir) / f"{stem}{ext}").unlink(missing_ok=True)
 
 
 def clean_vector_geometries(
@@ -580,34 +656,25 @@ def detections_to_shapefile(
         cx_px = (x1 + x2) / 2.0
         cy_px = (y1 + y2) / 2.0
 
-        # Pixel → geo coords via affine transform
-        geo_cx = transform.c + cx_px * transform.a
-        geo_cy = transform.f + cy_px * transform.e
+        # Pixel → geo coords via the full affine transform (also right for rotated rasters)
+        geo_cx, geo_cy = transform * (cx_px, cy_px)
 
         obb = det.get("obb_xywhr")  # [cx, cy, w, h, angle_rad] in pixel space
         if obb is not None and len(obb) == 5:
             px_cx, px_cy, pw, ph, angle_rad = obb
-            # Build axis-aligned box in pixel space, then rotate
-            half_w = pw / 2.0
-            half_h = ph / 2.0
-            # Convert pixel extents to geo units (assumes uniform pixel size)
-            geo_half_w = half_w * abs(transform.a)
-            geo_half_h = half_h * abs(transform.e)
-            rect = shapely_box(
-                geo_cx - geo_half_w, geo_cy - geo_half_h,
-                geo_cx + geo_half_w, geo_cy + geo_half_h,
-            )
-            # Rotate around centroid; YOLO angle is clockwise in image space
-            angle_deg = math.degrees(angle_rad)
-            geom = rotate(rect, -angle_deg, origin=(geo_cx, geo_cy), use_radians=False)
+            # Corners in pixel space (the YOLO angle is clockwise in the image), then to geo.
+            ux, uy = math.cos(angle_rad) * pw / 2.0, math.sin(angle_rad) * pw / 2.0
+            vx, vy = -math.sin(angle_rad) * ph / 2.0, math.cos(angle_rad) * ph / 2.0
+            geom = Polygon([
+                transform * (px_cx + a * ux + b * vx, px_cy + a * uy + b * vy)
+                for a, b in ((1, -1), (1, 1), (-1, 1), (-1, -1))
+            ])
         elif obb is not None and len(obb) == 8:
             # OBB-8 format: [x1, y1, x2, y2, x3, y3, x4, y4] in pixel coords
             corners_px = [(obb[i], obb[i+1]) for i in range(0, 8, 2)]
             corners_geo = []
             for px, py in corners_px:
-                gx = transform.c + px * transform.a
-                gy = transform.f + py * transform.e
-                corners_geo.append((gx, gy))
+                corners_geo.append(transform * (px, py))
             geom = Polygon(corners_geo)
         else:
             geom = Point(geo_cx, geo_cy)

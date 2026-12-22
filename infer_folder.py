@@ -13,10 +13,12 @@ log = get_logger(__name__)
 
 import config as CFG
 from inference.pipeline import GeoIntelPipeline
+from utils import counter
 from utils.ecw_compat import ecw_to_tif, is_ecw
 
 
-def infer_folder(test_folder: str, out_base_dir: str):
+def infer_folder(test_folder: str, out_base_dir: str, max_megapixels=None) -> bool:
+    """Process every raster in a folder. False when nothing could be processed."""
     test_folder_path = Path(test_folder)
     out_base_path = Path(out_base_dir)
 
@@ -43,7 +45,7 @@ def infer_folder(test_folder: str, out_base_dir: str):
 
     if not tifs:
         log.warning("No raster files (.tif, .tiff, .ecw) found in %s", test_folder)
-        return
+        return False
 
     log.info(f"\nFound {len(tifs)} image(s) to process in '{test_folder}'.")
 
@@ -51,19 +53,20 @@ def infer_folder(test_folder: str, out_base_dir: str):
     log.info("Loading models into VRAM (this happens only once)...")
     try:
         pipe = GeoIntelPipeline(
-            str(CFG.CKPT_DIR / f"stage1_{CFG.STAGE1['encoder']}_best.pth"),
-            str(CFG.CKPT_DIR / "stage2a_best.pth"),
-            str(CFG.CKPT_DIR / f"stage2b_{CFG.STAGE2B['model_variant']}" / "weights" / "best.pt"),
+            str(CFG.STAGE1_CKPT),
+            str(CFG.STAGE2A_CKPT),
+            str(CFG.STAGE2B_CKPT),
         )
     except Exception as e:
         log.error(
             "Failed to load models — ensure training has finished and checkpoints exist.\n"
             "Error: %s", e, exc_info=True
         )
-        return
+        return False
 
     # 3. Process each image sequentially
     successful = 0
+    summaries = []
     failed = 0
 
     with tempfile.TemporaryDirectory(prefix="geointel_ecw_") as _tmp:
@@ -75,7 +78,12 @@ def infer_folder(test_folder: str, out_base_dir: str):
             log.info(f"Source Path      : {raster}")
 
             # Create a unique output subfolder for this specific file
-            out_dir = out_base_path / raster.stem
+            # Keep the sub-folder structure so ``a/scene.tif`` and ``b/scene.tif`` do not overwrite
+            # each other's results.
+            try:
+                out_dir = out_base_path / raster.relative_to(test_folder_path).with_suffix("")
+            except ValueError:
+                out_dir = out_base_path / raster.stem
             out_dir.mkdir(parents=True, exist_ok=True)
 
             # Convert ECW → TIF if needed (deleted after this image is done)
@@ -91,7 +99,7 @@ def infer_folder(test_folder: str, out_base_dir: str):
                     continue
 
             try:
-                pipe.run(str(process_path), str(out_dir))
+                summaries.append(pipe.run(str(process_path), str(out_dir), max_megapixels=max_megapixels))
                 log.info(f"[*] Done! Results saved to: {out_dir}")
                 successful += 1
             except Exception as e:
@@ -108,7 +116,12 @@ def infer_folder(test_folder: str, out_base_dir: str):
     log.info(f"  Successfully processed : {successful}")
     log.info(f"  Failed to process      : {failed}")
     log.info(f"  All outputs saved to   : {out_base_path.absolute()}")
+    if summaries:
+        totals = counter.merge_summaries(summaries)
+        counter.write_summary(totals, out_base_path, "batch")
+        log.info("%s", counter.format_text(totals))
     log.info(f"{'=' * 65}\n")
+    return successful > 0
 
 
 if __name__ == "__main__":
@@ -118,13 +131,18 @@ if __name__ == "__main__":
     ap.add_argument(
         "--test_folder",
         required=True,
-        help="Path to the folder containing raster files (.tif, .tiff, .ecw) (e.g., 'C:/Users/Dell/Downloads/test_images')",
+        help="Path to the folder containing raster files (.tif, .tiff, .ecw) (e.g., '/data/test_images' or 'D:/test_images')",
     )
     ap.add_argument(
         "--out_folder",
         default="./outputs/batch_inference",
         help="Base directory to save results. Each image will get its own subfolder here.",
     )
+    ap.add_argument(
+        "--max_megapixels", type=float, default=None,
+        help="Downsample larger images to this size first (much faster on a slow PC, but small "
+             "objects may be missed), e.g. 25",
+    )
     args = ap.parse_args()
 
-    infer_folder(args.test_folder, args.out_folder)
+    sys.exit(0 if infer_folder(args.test_folder, args.out_folder, args.max_megapixels) else 1)

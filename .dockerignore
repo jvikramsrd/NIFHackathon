@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+wandb
+dataset
+outputs
+logs
+checkpoints
+build
+dist
+**/__pycache__
+**/*.pyc
+*.pptx

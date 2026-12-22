@@ -26,10 +26,9 @@ pipeline_sources = [
     (str(ROOT / "run_pipeline.py"),    "."),
     (str(ROOT / "infer_folder.py"),    "."),
     (str(ROOT / "export_models.py"),   "."),
-    (str(ROOT / "run_stage2b.py"),     "."),
+    (str(ROOT / "train.py"),           "."),
+    (str(ROOT / "models.py"),          "."),
     (str(ROOT / "data"),               "data"),
-    (str(ROOT / "models"),             "models"),
-    (str(ROOT / "train"),              "train"),
     (str(ROOT / "inference"),          "inference"),
     (str(ROOT / "utils"),              "utils"),
 ]

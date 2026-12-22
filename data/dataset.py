@@ -8,6 +8,7 @@ data/dataset.py  (A4000-optimised)
 """
 
 import os
+import re
 import random
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +20,8 @@ import numpy as np
 import torch
 from albumentations.pytorch import ToTensorV2
 from torch.utils.data import Dataset
+
+from utils.splits import choose_val_groups, n_val_groups, stratified_pick
 
 # ─────────────────────────────────────────────────────────────────────────────
 # STAGE 1 — Segmentation Dataset
@@ -92,6 +95,42 @@ class SegmentationDataset(Dataset):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# Crops whose luminance std is below this (0-255 scale) are not amplified further: standardising
+# a near-flat crop would otherwise blow sensor noise up to full contrast.
+_MIN_CROP_STD = 4.0
+
+
+def stretch_crop_contrast(img: np.ndarray, mode: str = "luminance") -> np.ndarray:
+    """Per-crop contrast standardisation (uint8 RGB -> uint8 RGB).
+
+    The SAME function and mode must be used at training, validation and inference time.
+
+    mode="luminance"   the channel-average brightness is standardised to mean 127 / std 64
+                       (std floored at ``_MIN_CROP_STD``) and the colour (each channel's
+                       offset from that brightness) is added back UNCHANGED. Exposure and
+                       contrast are normalised while the colour differences that separate
+                       terracotta tile / grey RCC / blue-grey tin roofs are preserved and
+                       never amplified (so flat, strongly coloured roofs do not saturate).
+    mode="per_channel" every channel is standardised separately to mean 127 / std 64
+                       (erases absolute colour).
+    """
+    img_f = img.astype(np.float32)
+    if mode == "luminance":
+        lum = img_f.mean(axis=2, keepdims=True)
+        mean = float(lum.mean())
+        gain = 64.0 / max(float(lum.std()), _MIN_CROP_STD)
+        out = (lum - mean) * gain + 127.0 + (img_f - lum)
+    elif mode == "per_channel":
+        mean = img_f.mean(axis=(0, 1), keepdims=True)
+        std = np.maximum(img_f.std(axis=(0, 1), keepdims=True), _MIN_CROP_STD)
+        out = (img_f - mean) / std * 64.0 + 127.0
+    else:
+        raise ValueError(f"Unknown contrast mode: {mode!r} (use 'luminance' or 'per_channel')")
+    np.clip(out, 0, 255, out=out)
+    np.rint(out, out=out)
+    return out.astype(np.uint8)
+
+
 class RooftopDataset(Dataset):
     def __init__(
         self,
@@ -104,7 +143,9 @@ class RooftopDataset(Dataset):
         use_randaugment=False,
         randaugment_n=2,
         randaugment_m=7,
+        contrast_mode="luminance",
     ):
+        self.contrast_mode = contrast_mode
         self.root = Path(root_dir)
         self.class_names = class_names
         self.c2id = {c: i for i, c in enumerate(class_names)}
@@ -145,20 +186,7 @@ class RooftopDataset(Dataset):
             raise ValueError(f"Failed to read image at {path}")
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
-        # Per-crop contrast normalisation, in place: replaces
-        #   img_norm = (img_f - mean) / std * 64.0 + 127.0
-        # which allocated 4 float32 buffers per sample (~600 KB each for a
-        # 224×224 crop). Doing it in place keeps the math identical with one
-        # float-tensor allocation total.
-        img_f = img.astype(np.float32)
-        mean = img_f.mean(axis=(0, 1), keepdims=True)
-        std = img_f.std(axis=(0, 1), keepdims=True) + 1e-6
-        img_f -= mean
-        img_f /= std
-        img_f *= 64.0
-        img_f += 127.0
-        np.clip(img_f, 0, 255, out=img_f)
-        img = img_f.astype(np.uint8)
+        img = stretch_crop_contrast(img, mode=self.contrast_mode)
 
         img = self.transform(image=img)["image"]
         return img, torch.tensor(label, dtype=torch.long)
@@ -392,6 +420,9 @@ def get_clf_val_transforms(crop_size: int = 160):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+_CROP_NAME_RE = re.compile(r"^(?P<folder>.*?)_bldg(?P<idx>\d{6,})_(?P<stem>.+)$")
+
+
 def split_clf_dataset(
     root_dir,
     class_names,
@@ -401,6 +432,7 @@ def split_clf_dataset(
     use_randaugment=False,
     randaugment_n=2,
     randaugment_m=7,
+    contrast_mode="luminance",
 ):
     from collections import defaultdict
     c2id = {c: i for i, c in enumerate(class_names)}
@@ -420,40 +452,63 @@ def split_clf_dataset(
     if not all_samples:
         raise ValueError(f"No valid training samples found in {root_dir}")
 
+    # Group crops by SOURCE RASTER so a raster never straddles train and val.
+    # Crop names are  "<folder>_bldg<idx:06d>_<rasterstem>.png"  (see
+    # data/preprocessing.py); the group key is therefore "<folder>|<rasterstem>".
+    # Legacy names "<stem>_<idx>.png" fall back to the stem.
     raster_groups = defaultdict(list)
     for p, label in all_samples:
-        if "_bldg" in p.stem:
-            parts = p.stem.split("_bldg")
-            prefix = parts[0] + "_bldg" + parts[1][:6]
+        m = _CROP_NAME_RE.match(p.stem)
+        if m:
+            prefix = f"{m.group('folder')}|{m.group('stem')}"
         else:
-            prefix = p.stem.rsplit("_", 1)[0]
-        if not prefix:
-            prefix = "ungrouped"
+            prefix = p.stem.rsplit("_", 1)[0] or "ungrouped"
         raster_groups[prefix].append((p, label))
 
     raster_names = sorted(raster_groups.keys())
     n_rasters = len(raster_names)
-    
-    rng.shuffle(raster_names)
-    n_val_rasters = max(1, round(n_rasters * val_fraction))
-    if n_val_rasters >= n_rasters and n_rasters > 1:
-        n_val_rasters = n_rasters - 1
+    n_val_rasters = n_val_groups(n_rasters, val_fraction)
 
-    val_raster_set = set(raster_names[:n_val_rasters])
-    
-    for prefix, samples in raster_groups.items():
+    import logging as _lg
+    _l = _lg.getLogger(__name__)
+
+    val_raster_set: set = set()
+    if n_val_rasters > 0:
+        # Choose held-out rasters so that EVERY class present anywhere appears in both
+        # the training and the validation side (retries a deterministic shuffle).
+        group_classes = {name: {lbl for _, lbl in samples} for name, samples in raster_groups.items()}
+        val_names, covered = choose_val_groups(raster_names, n_val_rasters, group_classes, seed)
+        val_raster_set = set(val_names)
+        if not covered:
+            _l.warning(
+                "split_clf_dataset: no raster-level split puts every class in both train and "
+                "val (%d rasters, %d held out). Some classes are missing from one side; "
+                "per-class validation metrics for them are unreliable.",
+                n_rasters, n_val_rasters,
+            )
+
+    for prefix in raster_names:
         if prefix in val_raster_set:
-            val_samples.extend(samples)
+            val_samples.extend(raster_groups[prefix])
         else:
-            trn_samples.extend(samples)
+            trn_samples.extend(raster_groups[prefix])
 
-    if not trn_samples:
-        trn_samples = all_samples
-        val_samples = []
-    elif not val_samples:
-        val_samples = trn_samples[:max(1, len(trn_samples) // 10)] if len(trn_samples) > 10 else []
-        trn_samples = trn_samples[len(val_samples):]
+    if not val_samples:
+        # Only one source raster: a leak-free split is impossible. Fall back to a
+        # shuffled crop-level hold-out and say so loudly.
+        _l.warning(
+            "split_clf_dataset: only %d source raster(s) found; falling back to a "
+            "crop-level split (validation will be optimistic).", n_rasters,
+        )
+        trn_samples.sort(key=lambda x: str(x[0]))  # listing order is filesystem dependent
+        rng.shuffle(trn_samples)
+        n_val = max(1, len(trn_samples) // 10) if len(trn_samples) > 1 else 0
+        val_samples = trn_samples[:n_val]
+        trn_samples = trn_samples[n_val:]
 
+    # Deterministic order independent of directory-listing order.
+    trn_samples.sort(key=lambda x: str(x[0]))
+    val_samples.sort(key=lambda x: str(x[0]))
     rng.shuffle(trn_samples)
     rng.shuffle(val_samples)
 
@@ -475,9 +530,11 @@ def split_clf_dataset(
         use_randaugment=use_randaugment,
         randaugment_n=randaugment_n,
         randaugment_m=randaugment_m,
+        contrast_mode=contrast_mode,
     )
     val_ds = RooftopDataset(
-        root_dir, class_names, crop_size, is_train=False, samples=val_samples
+        root_dir, class_names, crop_size, is_train=False, samples=val_samples,
+        contrast_mode=contrast_mode,
     )
     return train_ds, val_ds
 
@@ -520,6 +577,7 @@ def split_dataset(
     ]
     if not all_imgs:
         raise ValueError(f"No valid PNG patches found in {img_dir}")
+    all_imgs.sort()  # directory-listing order is filesystem dependent; keep splits reproducible
 
     rng = random.Random(seed)
 
@@ -563,31 +621,20 @@ def split_dataset(
         name: (sum(tile_fg[t] for t in tiles) / len(tiles))
         for name, tiles in raster_groups.items()
     }
-    raster_names.sort(key=lambda n: raster_mean_fg[n])
+    raster_names.sort(key=lambda n: (raster_mean_fg[n], n))
 
-    # ── Step 4: deterministic raster-level val selection ───────────────────
-    # Shuffle with a fixed seed *within* foreground strata so the selection is
-    # reproducible while still picking a representative subset.
-    n_val_rasters = max(1, round(n_rasters * val_fraction))
-    if n_val_rasters >= n_rasters:
-        n_val_rasters = max(1, n_rasters - 1)
-
-    # Stratify rasters into 4 fg-ratio buckets, pick proportionally from each.
-    strata_size = max(1, n_rasters // 4)
-    strata = [raster_names[i: i + strata_size] for i in range(0, n_rasters, strata_size)]
-    val_raster_set: set[str] = set()
-    remaining = n_val_rasters
-    for si, stratum in enumerate(strata):
-        shuffled = list(stratum)
-        rng.shuffle(shuffled)
-        # Proportional allocation; last stratum gets whatever remains
-        if si < len(strata) - 1:
-            take = max(0, round(len(shuffled) / n_rasters * n_val_rasters))
-        else:
-            take = remaining
-        take = min(take, len(shuffled))
-        val_raster_set.update(shuffled[:take])
-        remaining -= take
+    # ── Step 4: stratified raster-level val selection ──────────────────────
+    # Exactly n_val_rasters rasters are held out, spread evenly across the
+    # foreground-ratio ranking (one random pick from each of n_val contiguous
+    # segments), so validation covers sparse AND dense scenes. Deterministic per seed.
+    n_val_rasters = n_val_groups(n_rasters, val_fraction)
+    if n_val_rasters == 0:
+        import logging as _lg0
+        _lg0.getLogger(__name__).warning(
+            "split_dataset: only %d source raster(s); falling back to a tile-level hold-out.",
+            n_rasters,
+        )
+    val_raster_set: set[str] = set(stratified_pick(raster_names, n_val_rasters, rng))
 
     # ── Step 5: assign tiles based on raster assignment ─────────────────────
     trn_imgs: list[Path] = []
@@ -612,6 +659,7 @@ def split_dataset(
         trn_imgs = all_imgs
         val_imgs = []
     elif not val_imgs:
+        rng.shuffle(trn_imgs)  # random (not spatially contiguous) hold-out
         val_imgs = trn_imgs[: max(1, len(trn_imgs) // 10)] if len(trn_imgs) > 10 else []
         trn_imgs = trn_imgs[len(val_imgs):]
 

@@ -1,0 +1,13 @@
+{
+  "id": "jvikramsrd/geo-intel-train",
+  "title": "geo-intel-train",
+  "code_file": "train_kaggle.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

@@ -17,7 +17,7 @@ when processing of that raster finishes.
 CRITICAL: convert ECW files ONE AT A TIME.
 The Hexagon ECW SDK 5.5 (inside QGIS) silently fails when multiple
 gdal_translate processes open it concurrently.  Always call ecw_to_tif()
-sequentially — never in parallel.  The caller (preprocess_folder) ensures
+sequentially — never in parallel.  The caller ensures
 this by converting all ECW files before spawning worker processes.
 """
 
